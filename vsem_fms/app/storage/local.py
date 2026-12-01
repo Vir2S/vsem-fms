@@ -8,7 +8,8 @@ import tempfile
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import Any
+from contextlib import contextmanager
+from typing import Any, Awaitable, Callable
 
 from anyio import Path as AsyncPath
 from anyio import open_file, to_thread
@@ -22,8 +23,12 @@ from vsem_fms.app.exceptions.file_exceptions import (
     InsufficientStorageError,
     InvalidFileNameError,
     StorageUnavailableError,
+    StorageConflictError,
+    StorageBackendError,
 )
-from vsem_fms.app.storage.base import FolderUsage, StorageBackend, StorageDownload
+from vsem_fms.app.storage.base import ContentSnapshot, FolderUsage, StorageBackend, StorageDownload
+from vsem_fms.app.storage.custom_metadata import open_regular_file, read_local_metadata, write_local_metadata
+from vsem_fms.app.storage.folders import FolderEntry, is_inventory_file, is_storage_id
 
 
 class LocalStorageBackend(StorageBackend):
@@ -165,6 +170,93 @@ class LocalStorageBackend(StorageBackend):
             if await temp_path.exists():
                 await temp_path.unlink()
 
+    @staticmethod
+    @contextmanager
+    def _inventory_directory(path: str, *, dir_fd: int | None = None):
+        """Use directory descriptors so a replaced symlink cannot redirect deletion."""
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        try:
+            yield fd
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _inventory_identity(info: os.stat_result) -> tuple[int, ...]:
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    async def list_folder_entries(
+        self, folder: str | None = None, subfolder: str | None = None,
+        *, max_entries: int | None = None,
+    ) -> list[FolderEntry]:
+        folder_id = self._hash_value(folder) if folder is not None else None
+        subfolder_id = self._hash_value(subfolder) if subfolder is not None else None
+
+        def scan() -> list[FolderEntry]:
+            result: list[FolderEntry] = []
+            try:
+                with self._inventory_directory(str(self.base_dir)) as root_fd:
+                    with os.scandir(root_fd) as parents:
+                        for parent in parents:
+                            if (not is_storage_id(parent.name) or (folder_id is not None and parent.name != folder_id)
+                                    or not parent.is_dir(follow_symlinks=False)):
+                                continue
+                            try:
+                                with self._inventory_directory(parent.name, dir_fd=root_fd) as parent_fd:
+                                    with os.scandir(parent_fd) as children:
+                                        for child in children:
+                                            if (not is_storage_id(child.name) or (subfolder_id is not None and child.name != subfolder_id)
+                                                    or not child.is_dir(follow_symlinks=False)):
+                                                continue
+                                            try:
+                                                with self._inventory_directory(child.name, dir_fd=parent_fd) as child_fd:
+                                                    with os.scandir(child_fd) as files:
+                                                        for entry in files:
+                                                            if not is_inventory_file(entry.name):
+                                                                continue
+                                                            try:
+                                                                info = entry.stat(follow_symlinks=False)
+                                                            except FileNotFoundError:
+                                                                continue
+                                                            if not stat.S_ISREG(info.st_mode):
+                                                                continue
+                                                            result.append(FolderEntry(parent.name, child.name, entry.name,
+                                                                                      info.st_size, self._inventory_identity(info)))
+                                                            if max_entries is not None and len(result) >= max_entries:
+                                                                return result
+                                            except FileNotFoundError:
+                                                continue
+                            except FileNotFoundError:
+                                continue
+            except FileNotFoundError:
+                pass
+            return result
+
+        try:
+            return await to_thread.run_sync(scan)
+        except OSError:
+            raise StorageUnavailableError() from None
+
+    async def delete_folder_entry(self, entry: FolderEntry) -> None:
+        if not (is_storage_id(entry.folder_id) and is_storage_id(entry.subfolder_id)
+                and is_inventory_file(entry.filename)):
+            raise StorageConflictError()
+
+        def remove() -> None:
+            with self._inventory_directory(str(self.base_dir)) as root_fd:
+                with self._inventory_directory(entry.folder_id, dir_fd=root_fd) as parent_fd:
+                    with self._inventory_directory(entry.subfolder_id, dir_fd=parent_fd) as child_fd:
+                        info = os.stat(entry.filename, dir_fd=child_fd, follow_symlinks=False)
+                        if not stat.S_ISREG(info.st_mode) or self._inventory_identity(info) != entry.identity:
+                            raise StorageConflictError()
+                        os.unlink(entry.filename, dir_fd=child_fd)
+
+        try:
+            await to_thread.run_sync(remove)
+        except FileNotFoundError:
+            raise StorageConflictError() from None
+        except OSError:
+            raise StorageUnavailableError() from None
+
     async def get_folder_usage(
         self, folder: str, *, target: tuple[str, str] | None = None,
     ) -> FolderUsage:
@@ -213,6 +305,7 @@ class LocalStorageBackend(StorageBackend):
         subfolder: str,
         *,
         overwrite: bool = True,
+        custom_metadata: dict[str, str] | None = None,
     ) -> None:
         """Save a file using temp-write + atomic commit semantics."""
         filename = self._validate_filename(file.filename)
@@ -225,6 +318,11 @@ class LocalStorageBackend(StorageBackend):
         temp_path = await self._write_file_stream(file=file, directory=final_path.parent)
 
         try:
+            if custom_metadata:
+                def attach() -> None:
+                    with open_regular_file(str(temp_path)) as fd:
+                        write_local_metadata(fd, custom_metadata)
+                await to_thread.run_sync(attach)
             await self._commit_temp_file(temp_path=temp_path, final_path=final_path, overwrite=overwrite)
         except BaseException:
             if await temp_path.exists():
@@ -247,6 +345,93 @@ class LocalStorageBackend(StorageBackend):
             size=stat_result.st_size,
             local_path=str(file_path),
         )
+
+    async def get_content_snapshot(self, folder: str, subfolder: str, filename: str) -> ContentSnapshot:
+        download = await self.get_download(folder, subfolder, filename)
+        if download.local_path is None:
+            raise StorageBackendError("Local download path is missing.")
+        path = AsyncPath(download.local_path)
+        info = await path.stat()
+        digest = await self._calculate_sha256(path)
+        if self._inventory_identity(await path.stat()) != self._inventory_identity(info):
+            raise StorageConflictError()
+        return ContentSnapshot({
+            "sha256": digest, "size": info.st_size, "content_type": download.content_type,
+            "modified_at": datetime.fromtimestamp(info.st_mtime, timezone.utc).isoformat(),
+        }, download=download, identity=self._inventory_identity(info))
+
+    async def delete_content_snapshot(self, folder: str, subfolder: str, filename: str,
+                                      snapshot: ContentSnapshot) -> None:
+        """Use a no-follow identity check and refuse unseen legacy aliases."""
+        current, legacy = self._file_candidates(folder, subfolder, filename)
+        if snapshot.download is None or snapshot.download.local_path is None:
+            raise StorageConflictError()
+        selected = AsyncPath(snapshot.download.local_path)
+        if selected not in {current, legacy}:
+            raise StorageConflictError()
+
+        def remove() -> None:
+            try:
+                with self._inventory_directory(str(self.base_dir)) as root_fd:
+                    with self._inventory_directory(self._hash_value(folder), dir_fd=root_fd) as folder_fd:
+                        with self._inventory_directory(self._hash_value(subfolder), dir_fd=folder_fd) as sub_fd:
+                            for candidate in {current, legacy} - {selected}:
+                                try:
+                                    os.stat(candidate.name, dir_fd=sub_fd, follow_symlinks=False)
+                                except FileNotFoundError:
+                                    continue
+                                raise StorageConflictError()
+                            info = os.stat(selected.name, dir_fd=sub_fd, follow_symlinks=False)
+                            if not stat.S_ISREG(info.st_mode) or self._inventory_identity(info) != snapshot.identity:
+                                raise StorageConflictError()
+                            os.unlink(selected.name, dir_fd=sub_fd)
+            except FileNotFoundError as exc:
+                raise StorageConflictError() from exc
+            except OSError:
+                raise StorageBackendError("Unable to conditionally delete local file.") from None
+
+        await to_thread.run_sync(remove)
+
+    async def get_copy_source(
+        self, source: tuple[str, str, str], destination: tuple[str, str, str],
+    ) -> StorageDownload:
+        """Reject aliases that could overwrite or unlink the source legacy file."""
+        if set(self._file_candidates(*source)) & set(self._file_candidates(*destination)):
+            raise StorageConflictError()
+        return await self.get_download(*source)
+
+    async def get_move_source(
+        self, source: tuple[str, str, str], destination: tuple[str, str, str],
+    ) -> tuple[StorageDownload, Callable[[], Awaitable[None]]]:
+        """Capture the source identity; callers must hold the folder mutation locks."""
+        download = await self.get_copy_source(source, destination)
+        candidates = set(self._file_candidates(*source))
+        if download.local_path is None:
+            raise StorageConflictError()
+        path = AsyncPath(download.local_path)
+
+        def snapshot() -> tuple[int, int, int, int, int]:
+            info = os.lstat(str(path))
+            if not stat.S_ISREG(info.st_mode):
+                raise StorageConflictError()
+            if any(os.path.lexists(str(candidate)) for candidate in candidates if candidate != path):
+                # Never remove an unseen legacy/current counterpart.
+                raise StorageConflictError()
+            return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+        identity = await to_thread.run_sync(snapshot)
+
+        async def delete_source() -> None:
+            def remove() -> None:
+                try:
+                    if snapshot() != identity:
+                        raise StorageConflictError()
+                    os.unlink(str(path))
+                except FileNotFoundError as exc:
+                    raise StorageConflictError() from exc
+            await to_thread.run_sync(remove)
+
+        return download, delete_source
 
     async def read_file(self, folder: str, subfolder: str, filename: str) -> bytes:
         """Read a file into memory. Used only for inline text responses."""
@@ -328,13 +513,61 @@ class LocalStorageBackend(StorageBackend):
         stat_result = await file_path.stat()
         content_type = mimetypes.guess_type(logical_filename)[0] or "application/octet-stream"
         modified_at = datetime.fromtimestamp(stat_result.st_mtime, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        def read_attributes() -> dict[str, str]:
+            try:
+                with open_regular_file(str(file_path)) as fd:
+                    if self._inventory_identity(os.fstat(fd)) != self._inventory_identity(stat_result):
+                        raise StorageConflictError()
+                    return read_local_metadata(fd)
+            except FileNotFoundError:
+                raise
+            except OSError:
+                raise StorageBackendError("Unable to read local custom metadata.") from None
+
+        attributes = await to_thread.run_sync(read_attributes)
+        sha256 = await self._calculate_sha256(file_path)
+        if self._inventory_identity(await file_path.stat()) != self._inventory_identity(stat_result):
+            raise StorageConflictError()
         return {
+            "custom_metadata": attributes,
             "filename": logical_filename,
             "size": stat_result.st_size,
             "content_type": content_type,
             "modified_at": modified_at,
-            "sha256": await self._calculate_sha256(file_path),
+            "sha256": sha256,
         }
+
+    async def replace_custom_metadata(
+        self, folder: str, subfolder: str, filename: str, value: dict[str, str],
+    ) -> None:
+        current, legacy = self._file_candidates(folder, subfolder, filename)
+
+        def update() -> None:
+            try:
+                with self._inventory_directory(str(self.base_dir)) as root_fd:
+                    with self._inventory_directory(self._hash_value(folder), dir_fd=root_fd) as folder_fd:
+                        with self._inventory_directory(self._hash_value(subfolder), dir_fd=folder_fd) as sub_fd:
+                            for name in dict.fromkeys((current.name, legacy.name)):
+                                opened = False
+                                try:
+                                    with open_regular_file(name, dir_fd=sub_fd) as fd:
+                                        opened = True
+                                        write_local_metadata(fd, value)
+                                        info = os.stat(name, dir_fd=sub_fd, follow_symlinks=False)
+                                        if not os.path.samestat(info, os.fstat(fd)):
+                                            raise StorageConflictError()
+                                        return
+                                except FileNotFoundError:
+                                    if opened:
+                                        raise StorageConflictError() from None
+                                    continue
+            except FileNotFoundError:
+                pass
+            except OSError:
+                raise StorageBackendError("Unable to update local custom metadata.") from None
+            raise FileNotFoundError(filename)
+
+        await to_thread.run_sync(update)
 
     async def get_file_metadata(self, folder: str, subfolder: str, filename: str) -> dict[str, Any]:
         """Return metadata for a logical file, including legacy storage resolution."""

@@ -1,7 +1,7 @@
 """Opt-in logical folder storage budgets for a single API worker."""
 from asyncio import Lock
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from os import SEEK_END
 
 from anyio import to_thread
@@ -15,7 +15,7 @@ from vsem_fms.app.storage.base import StorageBackend
 
 
 class StorageQuotas:
-    """Serialize check-and-write for configured folders on one event loop.
+    """Serialize API mutations for logical folders on one event loop.
 
     Entries are retained only while an operation holds or waits for the lock.
     No usage cache or reservation survives a failed request.
@@ -37,6 +37,14 @@ class StorageQuotas:
                 del self._locks[folder]
             else:
                 self._locks[folder] = (lock, remaining - 1)
+
+    @asynccontextmanager
+    async def guard_many(self, *folders: str) -> AsyncIterator[None]:
+        """Acquire distinct folder locks in a stable order to prevent move deadlocks."""
+        async with AsyncExitStack() as stack:
+            for folder in sorted(set(folders)):
+                await stack.enter_async_context(self.guard(folder))
+            yield
 
     @staticmethod
     async def check_upload(

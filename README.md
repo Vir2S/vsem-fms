@@ -1,6 +1,8 @@
 # VSEM FMS
 
-VSEM FMS is an asynchronous file management service built with FastAPI and AnyIO. It provides API-key protected upload, listing, retrieval, and deletion of files while keeping logical folder identifiers separate from the internal storage layout.
+VSEM FMS is an asynchronous file management service built with FastAPI and AnyIO. It provides API-key protected file operations for Local and S3-compatible storage while keeping logical folder identifiers separate from the internal storage layout.
+
+**Current release: v1.3.0 — Advanced File Operations.** This release adds copy, move, rename, bounded bulk operations, folder inventory and guarded deletion, custom file metadata, and conditional HTTP requests. See [CHANGELOG.md](CHANGELOG.md) for the full release history and the relevant sections below for backend-specific limitations.
 
 ## Requirements
 
@@ -187,7 +189,7 @@ API_KEYS='[{"id":"crm-prod","name":"CRM production","secret_hash":"<64-char-sha2
 Available scopes are:
 
 - `files:read` — download files, read JSON content, metadata, and `HEAD` headers
-- `files:write` — upload or overwrite files
+- `files:write` — upload or overwrite files and replace custom metadata
 - `files:delete` — delete files
 - `files:list` — list filenames and metadata
 - `admin` — grants every operation scope
@@ -275,7 +277,7 @@ An unknown folder has zero usage. Subfolder-scoped keys cannot inspect the
 parent folder's aggregate usage. The endpoint consumes the normal per-key
 request budget.
 
-**Deployment limits:** quota check-and-write and API deletion are serialized
+**Deployment limits:** API mutations and quota check-and-write are serialized
 per folder within a single API worker/event loop. To enforce quotas, run one
 API worker and one replica per managed storage namespace (the default Compose
 configuration), and do not write directly to that namespace outside the service.
@@ -302,12 +304,24 @@ request-body spooling before admission.
 | Method | Endpoint | Description |
 | --- | --- | --- |
 | `POST` | `/api/v1/files` | Upload a file using multipart form data |
+| `POST` | `/api/v1/files/copy` | Copy a file to a new logical location |
+| `POST` | `/api/v1/files/move` | Move a file to a new logical location |
+| `POST` | `/api/v1/files/rename` | Rename a file within its existing folder and subfolder |
+| `POST` | `/api/v1/files/bulk-delete` | Delete up to 100 files with per-item results |
+| `POST` | `/api/v1/files/bulk-copy` | Copy up to 100 files with per-item results |
+| `POST` | `/api/v1/files/bulk-move` | Move up to 100 files with per-item results |
 | `GET` | `/api/v1/files/{folder}/{subfolder}` | List logical filenames |
 | `GET` | `/api/v1/files/{folder}/{subfolder}/metadata` | List file metadata |
 | `GET` | `/api/v1/files/{folder}/{subfolder}/{filename}` | Retrieve a file |
 | `HEAD` | `/api/v1/files/{folder}/{subfolder}/{filename}` | Retrieve file metadata as headers |
 | `GET` | `/api/v1/files/{folder}/{subfolder}/{filename}/metadata` | Retrieve file metadata as JSON |
+| `PUT` | `/api/v1/files/{folder}/{subfolder}/{filename}/metadata` | Replace custom file attributes |
 | `DELETE` | `/api/v1/files/{folder}/{subfolder}/{filename}` | Delete a file |
+| `GET` | `/api/v1/folders` | Discover populated folder storage IDs (unrestricted admin) |
+| `GET` | `/api/v1/folders/{folder}` | Inspect parent folder and subfolder summaries |
+| `GET` | `/api/v1/folders/{folder}/{subfolder}` | Inspect a subfolder |
+| `DELETE` | `/api/v1/folders/{folder}?confirm=true` | Delete managed files across a parent folder |
+| `DELETE` | `/api/v1/folders/{folder}/{subfolder}?confirm=true` | Delete managed files in a subfolder |
 | `GET` | `/api/v1/quotas/{folder}` | Inspect parent-folder storage usage (admin) |
 
 ### Upload
@@ -332,11 +346,359 @@ Example response:
 
 The response contains a logical path only. Internal filesystem paths are never returned by the API.
 
+### Copy a file
+
+```bash
+curl -X POST http://localhost:5000/api/v1/files/copy \
+  -H "X-API-Key: replace-with-a-long-random-secret" \
+  -H "Content-Type: application/json" \
+  -d '{"source":{"folder":"user-1","subfolder":"project-1","filename":"example.txt"},"destination":{"folder":"user-1","subfolder":"archive","filename":"example-copy.txt"},"overwrite":false}'
+```
+
+Returns HTTP `201` with `{"message":"File copied successfully.","path":"user-1/archive/example-copy.txt"}`.
+The source is never deleted by copy. The key needs both `files:read` and
+`files:write` (or `admin`) and access to both logical locations. Copy consumes
+one request from the key's rate limit. `overwrite` defaults to `false`; an
+existing destination returns `409`. Identical logical locations and invalid
+path segments return `422`. Local legacy filename aliases that overlap the
+source are rejected with `409`. A missing source returns `404`.
+
+The API copies a bounded, disk-staged source snapshot and reuses the existing
+atomic upload path, including `MAX_FILE_SIZE_MB`, destination quota admission,
+conditional writes, disk reserve and checksum generation. It does not call
+S3 `CopyObject`: remote copies use GET followed by PUT or multipart upload,
+so they require local temporary disk space (the OS temp directory, configurable
+via `TMPDIR`), provider bandwidth and read/write permissions. The staging
+filesystem also respects `MIN_FREE_DISK_SPACE_MB`; the local backend may need
+space for both the staged snapshot and its atomic destination write. Copies
+may incur S3 transfer and request charges. S3 preserves the source content
+type; local MIME type is inferred from the destination filename. The new
+object has its own modification time and freshly computed checksum; provider
+versions, arbitrary provider metadata and tags are not cloned. FMS custom metadata travels with the staged snapshot. Quota synchronization
+is still single-worker only. A source changed or removed after it has been
+staged does not invalidate that snapshot. As with upload, a remote timeout
+may leave the final write outcome uncertain: inspect destination metadata
+before retrying. No storage migration is required.
+
+### Move a file
+
+```bash
+curl -X POST http://localhost:5000/api/v1/files/move \
+  -H "X-API-Key: replace-with-a-long-random-secret" \
+  -H "Content-Type: application/json" \
+  -d '{"source":{"folder":"user-1","subfolder":"project-1","filename":"example.txt"},"destination":{"folder":"user-1","subfolder":"archive","filename":"example.txt"},"overwrite":false}'
+```
+
+Returns HTTP `201` with `{"message":"File moved successfully.","path":"user-1/archive/example.txt"}`.
+Move needs `files:read`, `files:write` and `files:delete` (or `admin`),
+source and destination folder access, and consumes one rate-limit request.
+The destination uses the same bounded staging, quota checks and conditional
+write as copy. Only a confirmed destination commit permits source deletion.
+`overwrite` defaults to `false`; an existing destination returns `409`.
+Same-folder moves require enough quota for both source and destination
+until the source is removed, with credit for a replaced destination only.
+This deliberately prevents over-quota partial moves if deletion fails.
+
+Move is not a distributed transaction. If source deletion fails after a
+successful destination write, the destination is retained and the error
+explicitly reports that the destination was saved and source deletion is
+failed or unconfirmed. Depending on the error this is `409`, `500`, `502`,
+`503` or `504`. Inspect both paths and their checksums before retrying;
+do not assume the source still exists after a timeout. No automatic rollback
+or retry of the entire move is performed. Cancellation or process failure
+can also leave both copies. A destination write timeout is likewise ambiguous.
+
+Local move validates the source inode, timestamps and size before deletion;
+it rejects overlapping current/legacy filenames and ambiguous sources with
+both representations present. All API mutations, including writes without
+quotas, share parent-folder locks within one API worker. Cross-folder locks
+are acquired in sorted order. For safe move semantics use a single API worker
+and replica per storage namespace, without external writers. This serializes
+otherwise independent writes within a folder and may reduce throughput.
+Local identity checks are not an atomic filesystem compare-and-delete across
+processes; the independent retention worker is not covered by API locks.
+Do not run retention concurrently with moves if it may remove participating
+files. Neither backend protects the destination against external writers.
+
+S3 deletion uses the ETag returned with the actual source GET and a conditional
+`DeleteObject` (`If-Match`); there is no unconditional fallback. A missing
+ETag prevents the move, and a changed ETag returns `409` with the copy kept.
+Use only providers that enforce conditional deletion, and run the real S3
+integration suite against the deployment provider before enabling move.
+ETags cannot distinguish all same-content overwrites or metadata-only changes.
+S3 versioned buckets retain their provider-defined version/delete-marker
+behavior. The staging and bandwidth limitations of copy also apply to move.
+
+### Rename a file
+
+```bash
+curl -X POST http://localhost:5000/api/v1/files/rename \
+  -H "X-API-Key: replace-with-a-long-random-secret" \
+  -H "Content-Type: application/json" \
+  -d '{"source":{"folder":"user-1","subfolder":"project-1","filename":"example.txt"},"new_filename":"report.txt","overwrite":false}'
+```
+
+Returns HTTP `201` with `{"message":"File renamed successfully.","path":"user-1/project-1/report.txt"}`.
+Rename changes only the filename; use move to change folders. The new name
+must be a valid logical filename and differ from the original (`422` otherwise).
+An existing destination returns `409` unless `overwrite=true` is explicitly set.
+Rename requires `files:read`, `files:write` and `files:delete` (or `admin`),
+access to the source folder, and consumes one rate-limit request.
+
+Rename reuses the guarded move pipeline, not a filesystem rename or native
+S3 copy. All move limitations above apply, including temporary quota and disk
+headroom, single-worker locking, conditional S3 deletion support, and partial
+completion if source deletion fails. In particular, a failed destination write
+never triggers source deletion. If the destination was saved but deletion is
+unconfirmed, inspect both paths before retrying. Checksums are preserved for
+unchanged bytes; MIME type is derived using the same upload rules as move.
+
+### Bulk file operations
+
+Submit 1–100 items to `POST /api/v1/files/bulk-delete`,
+`POST /api/v1/files/bulk-copy`, or `POST /api/v1/files/bulk-move`.
+Delete items are logical file locations; copy and move items use the same
+`source`, `destination`, and optional `overwrite` fields as single-file
+operations. Overwrite defaults to `false`.
+
+```bash
+curl -X POST http://localhost:5000/api/v1/files/bulk-delete \
+  -H "X-API-Key: replace-with-a-long-random-secret" \
+  -H "Content-Type: application/json" \
+  -d '{"items":[{"folder":"user-1","subfolder":"project-1","filename":"old.txt"},{"folder":"user-1","subfolder":"project-1","filename":"missing.txt"}]}'
+```
+
+A processed batch returns HTTP `200`, even if some or all items fail:
+
+```json
+{
+  "succeeded": 1,
+  "failed": 1,
+  "results": [
+    {"index": 0, "status_code": 204, "path": "user-1/project-1/old.txt"},
+    {"index": 1, "status_code": 404, "detail": "File not found: missing.txt in user-1/project-1"}
+  ]
+}
+```
+
+Inspect every item's `status_code`. Successful copy/move items report `201`;
+delete items report `204`. Results retain the original zero-based input index.
+Invalid request structure, invalid paths, identical source/destination, unknown
+fields, or an out-of-range batch size reject the entire batch with `422` before
+mutations. Authentication and required scopes are checked for the whole request;
+folder restrictions are checked for each item (`403` on the denied item only).
+
+Copy requires `files:read` and `files:write`; move additionally requires
+`files:delete`; delete requires `files:delete`. Admin keys inherit all scopes
+but remain subject to folder restrictions. Quotas, safe overwrite behavior,
+conditional deletion and backend error handling are inherited from the
+single-file operations. The existing rate limiter counts HTTP requests, so
+one batch consumes one request, not one request per item. The maximum batch
+size bounds this amplification; use ingress limits for total request volume.
+
+At most four items are active per batch. Items touching the same logical parent
+folder (as either source or destination) execute in input order; independent
+folders may execute concurrently. This is a per-request limit, not a global
+worker limit. Multiple batches and external writers can still interleave.
+There is no batch transaction or rollback. Completed mutations remain committed
+if another item fails or the request is interrupted. When a move saves its
+destination but source deletion fails or is unconfirmed, its result includes
+`destination_saved: true`, the destination `path`, and the error status and
+message. Verify both locations before retrying. All single-operation storage,
+quota headroom, and provider limitations continue to apply. Prometheus measures
+the HTTP batch request, not the individual outcome codes inside its response.
+
+### Folder management
+
+The existing two-level hashed storage layout is unchanged. SHA-256 folder
+and subfolder IDs cannot be reversed to recover original names. Discovery
+returns `storage_id`, `file_count`, and `used_bytes` for populated folders,
+sorted by ID. Clients must keep their logical folder names or match known names
+by computing SHA-256 over their UTF-8 bytes. IDs are **not** accepted in place
+of logical names; there is no name registry or migration. No absolute paths
+or S3 keys are exposed.
+
+```bash
+curl -H "X-API-Key: replace-with-a-long-random-secret" \
+  http://localhost:5000/api/v1/folders/user-1
+```
+
+A parent summary contains the supplied logical `folder`, its `storage_id`,
+`file_count`, `used_bytes`, and a `subfolders` array of summaries. A subfolder
+summary adds the supplied logical `subfolder` and reports its own storage ID.
+Global discovery requires an unrestricted `admin` key. Targeted inventory
+requires `files:list` and access to the entire requested folder or subfolder.
+A subfolder-scoped key cannot inspect its parent or siblings, including with
+`admin`. Root inventory of empty storage returns an empty list; targeted
+inventory with no managed files returns `404`.
+
+Folder stats count current managed physical files, including legacy hashed
+filenames, without reading their content or checksums. Symlinks, staging
+names starting with `.upload-`, empty directories, and noncanonical layouts
+are excluded. Quota usage can differ if it includes unmanaged or temporary
+files. Inventory scans all matching files/objects (linear time and memory,
+including paginated S3 listings) and is not a storage-wide atomic snapshot.
+Large installations should use targeted inventory instead of global discovery.
+
+#### Confirmed folder deletion
+
+```bash
+curl -X DELETE -H "X-API-Key: replace-with-a-long-random-secret" \
+  'http://localhost:5000/api/v1/folders/user-1/project-1?confirm=true'
+```
+
+Only literal `confirm=true` is accepted; missing or other values return
+`422`. The operation requires `files:delete` and full access to the selected
+logical location. Deleting a parent includes all its managed subfolders;
+deleting a subfolder does not touch siblings. The endpoint returns HTTP `200`
+with `{"deleted_count": 2}` on success. A preflight snapshot is limited to
+1,000 managed files; larger targets return `409` without deletion. Use smaller
+subfolders or the bulk-delete API for larger targets. No bucket or arbitrary
+filesystem tree is removed; empty physical Local directories may remain.
+S3 deletes current objects, not historical versions in versioned buckets.
+
+Deletion shares parent-folder mutation locks with upload/copy/move/rename and
+bulk operations in one API worker. Local uses POSIX directory descriptors,
+no-follow opens, and file identity checks before unlinking. S3 uses the ETag
+from the listing as `If-Match` for each delete; a missing ETag rejects the
+snapshot before any deletion. Providers must support and honor conditional
+delete, and the namespace must be dedicated to FMS. A same-ETag replacement
+is not distinguishable by this condition. External writers and retention
+workers do not share API locks; Local stat/unlink is not atomic against an
+external writer. New files outside the snapshot are not deleted.
+
+Deletion is not transactional. The first failed or uncertain deletion stops
+processing; completed operations are not rolled back. Error responses include
+`detail.message`, `detail.deleted_count`, and `detail.unconfirmed_count`
+for the remaining snapshot items (including the failed/uncertain one).
+A timeout may have committed the delete; inspect the folder before retrying.
+Rate limiting counts each request once. The optional real S3 integration suite
+includes MinIO folder inventory, deletion, and stale-ETag checks.
+
 ### Retrieval behavior
 
 UTF-8 files with `.txt`, `.csv`, `.md`, `.json`, or `.xml` extensions are returned as JSON containing `filename` and `content`. All other extensions are streamed from the configured storage backend as downloads. Unknown extensions use `application/octet-stream` when no MIME type can be inferred.
 
-Metadata responses expose `filename`, `size`, `content_type`, `modified_at` (UTC), and a streaming-computed `sha256`. `HEAD` returns the same essential metadata through standard headers plus `ETag` and `X-Checksum-SHA256`, without a response body. The original filename-only list endpoint is unchanged for backward compatibility.
+Metadata responses expose `filename`, `size`, `content_type`, `modified_at` (UTC), a streaming-computed `sha256`, and a `custom_metadata` string map (empty for files with no custom attributes). `HEAD` returns the same essential metadata through standard headers plus `ETag` and `X-Checksum-SHA256`, without a response body. The original filename-only list endpoint is unchanged for backward compatibility.
+
+### Conditional requests
+
+Single-file `GET` and `HEAD` expose the same quoted content validator
+(`"sha256:<hex>"`), `Last-Modified` in HTTP-date format, and
+`X-Checksum-SHA256`. The original HEAD file-size and content-type contract is
+preserved, including for text files whose GET representation is JSON.
+Authenticated responses use `Cache-Control: private, no-cache` and
+`Vary: X-API-Key`. Authenticate and authorize before evaluating preconditions;
+a missing file still returns `404`.
+
+| Header | File GET / HEAD | Single-file DELETE | Metadata GET |
+|---|---|---|---|
+| `If-Match` | Strong match required; otherwise `412` | Same | Same |
+| `If-None-Match` | Weak match returns `304` | Match returns `412` | Match returns `304` |
+| `If-Modified-Since` | Unchanged returns `304` | Ignored | Ignored |
+| `If-Unmodified-Since` | Modified returns `412` | Same | Ignored |
+
+Entity-tag lists and the `*` wildcard are supported. `If-Match` takes precedence
+over `If-Unmodified-Since`; `If-None-Match` takes precedence over
+`If-Modified-Since`. Invalid dates are ignored; malformed tag syntax returns
+`400`. Responses with `304` have no body. Failed read preconditions return an
+empty `412` with current validators. Failed delete preconditions return `412`
+without exposing content validators to delete-only keys. Local range downloads
+continue to work after precondition evaluation. For example:
+
+```bash
+curl -I -H "X-API-Key: replace-with-a-long-random-secret" \
+  http://localhost:5000/api/v1/files/customer/documents/invoice.pdf
+
+curl -i -H "X-API-Key: replace-with-a-long-random-secret" \
+  -H 'If-None-Match: "sha256:<hex>"' \
+  http://localhost:5000/api/v1/files/customer/documents/invoice.pdf
+
+curl -X DELETE -i -H "X-API-Key: replace-with-a-long-random-secret" \
+  -H 'If-Match: "sha256:<hex>"' \
+  http://localhost:5000/api/v1/files/customer/documents/invoice.pdf
+```
+
+Substitute the exact returned ETag, including quotes. The single-file metadata
+GET has a separate `"metadata-sha256:<hex>"` validator derived from its JSON
+body, so changing custom attributes invalidates metadata caches independently
+of the file content. Date preconditions do not apply to metadata JSON because
+local xattr updates need not change file mtime. Conditional request headers are
+not applied to uploads, metadata PUT, copy/move/rename or bulk operations.
+
+**Costs and guarantees:** Local storage calculates the content checksum from
+file bytes before serving a response. The folder mutation guard is held for
+the GET response lifetime to avoid an API overwrite between validator evaluation
+and the streamed body; slow downloads can therefore delay other operations in
+the same logical folder on that worker. External filesystem writers, cleanup
+workers, and other API workers are not coordinated by this lock. S3 objects
+with a stored SHA-256 can return binary `304` without downloading the body;
+legacy objects require a checksum scan. For a full S3 GET, FMS verifies the
+object identity and metadata against the initial snapshot before sending bytes,
+returning `409` if the object changed. Text GET still reads and validates UTF-8
+before returning `304`. Dates have only second-level precision; use ETags when
+accuracy matters. Conditional DELETE uses local identity checks and native S3
+`If-Match`, with no unconditional fallback. Providers must implement conditional
+deletes; same-content rewrites can share an ETag and external local changes
+between the final identity check and unlink are not fully synchronized.
+
+### Custom file metadata
+
+Set or replace a file's custom attributes using the existing logical metadata URL:
+
+```bash
+curl -X PUT http://localhost:5000/api/v1/files/customer/documents/invoice.pdf/metadata \
+  -H "X-API-Key: replace-with-a-long-random-secret" \
+  -H "Content-Type: application/json" \
+  -d '{"custom_metadata":{"document_type":"invoice","owner":"Accounting"}}'
+```
+
+Returns `200 OK` with `{"custom_metadata":{"document_type":"invoice","owner":"Accounting"}}`.
+The map is replaced in full, not merged; use `{"custom_metadata":{}}` to clear it.
+The request requires `files:write` or `admin` and access to the logical folder.
+Existing single-file and paginated metadata GET endpoints include the map under
+`custom_metadata` using their existing `files:read` or `files:list` scopes.
+`HEAD`, filename-only listings and file downloads do not expose custom attributes.
+Invalid attributes return `422`, missing files return `404`, and conflicting
+conditional writes return `409`. Normal per-key rate limits apply.
+
+The map accepts at most 16 entries, keys of 1–64 ASCII letters, digits, dots,
+underscores or hyphens, and string values of up to 256 characters. The complete
+UTF-8 JSON map encoded as Base64 must fit in 1024 bytes. Custom keys are nested
+and cannot override standard fields such as `sha256` or `size`. Do not store
+credentials in custom attributes: metadata is visible to authorized readers
+and listers. No new database or sidecar files are introduced. Existing files
+return an empty map until attributes are set. Copy, move, rename and their bulk
+variants carry the FMS attributes from the source snapshot; a regular upload
+that overwrites a file resets its attributes. Deletion and retention remove
+attributes with the object. Quotas measure file contents, not attribute bytes.
+
+**Local:** attributes live in the `user.vsem_fms.custom_metadata` extended
+attribute of the file inode. Setting or clearing them requires a filesystem
+and Python runtime with Linux user xattr support (including the mounted storage
+volume). A failed xattr update returns `502`; no sidecar fallback is used.
+Reads on filesystems without xattr support return an empty map. Local metadata
+updates do not change file contents or mtime. Backups/migrations must preserve
+extended attributes to preserve custom metadata (for example `rsync -X`).
+
+**S3:** the map lives in object user metadata (`x-amz-meta-vsem-custom-metadata`).
+S3 cannot edit this field in place: the endpoint stages the current object to
+bounded temporary disk space and conditionally reuploads it with `If-Match`
+on PUT or multipart completion. The provider must implement those preconditions;
+FMS does not retry unconditionally. The same content type, SHA-256, existing
+user metadata, supported GET-reported object properties and existing tags are
+retained. This operation requires `s3:GetObjectTagging` (or
+`s3:GetObjectVersionTagging` for versioned objects) and `s3:PutObjectTagging`
+when preserving tags, in addition to normal read/write permissions. If the tag
+read is denied, the update fails before writing. This is not a full clone of
+provider-specific ACLs or settings; use the API for FMS-managed objects under
+bucket-default access controls. S3 metadata updates incur transfer/request
+costs, require the normal max-file-size and temporary disk limits, and advance
+`LastModified`, restarting the S3 retention age; versioned buckets create a new
+version. Updates do not increase the logical content quota. API mutations share
+the existing single-worker folder lock. ETags cannot detect all same-content
+rewrites or concurrent external metadata/tag changes; independent external
+writers are not coordinated. After a timeout, inspect metadata before retrying.
 
 ### Cursor pagination
 
@@ -534,12 +896,13 @@ pytest -q -m s3_integration
 docker rm -f fms-minio-test
 ```
 
-GitHub Actions runs the unit and real S3 jobs on pull requests only. The S3 job
-waits for MinIO readiness, fails on connectivity or test failures, and removes
-the test container even if a step fails. The Docker build depends on both jobs.
-The pinned MinIO image is for isolated testing only. If its registry becomes
-unavailable, set the repository variable `FMS_MINIO_TEST_IMAGE` to an approved
-mirror of the same release. Integration tests do not qualify all S3 providers.
+GitHub Actions runs the non-integration test suite and Docker/monitoring checks
+on pull requests only. MinIO is not started in CI and real S3 tests are manual
+opt-in checks using the commands above. Docker builds use the root
+`requirements.txt`, shared with the test environment; the legacy
+`vsem_fms/requirements.txt` is kept in sync for compatibility. CI verifies API
+container startup before running the monitoring smoke test and prints service
+logs on failure. Integration tests do not qualify all S3 providers.
 
 ## Author
 
