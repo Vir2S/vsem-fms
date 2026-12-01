@@ -136,3 +136,19 @@ def test_s3_pool_size_configuration(monkeypatch):
     monkeypatch.setenv("S3_MAX_POOL_CONNECTIONS", "0")
     with pytest.raises(ValidationError, match="S3_MAX_POOL_CONNECTIONS"):
         Settings(_env_file=None)
+
+
+def test_s3_timeout_and_retry_configuration(monkeypatch):
+    import pytest
+    from pydantic import ValidationError
+
+    config = Settings(_env_file=None)
+    assert (config.S3_CONNECT_TIMEOUT_SECONDS, config.S3_READ_TIMEOUT_SECONDS, config.S3_MAX_ATTEMPTS) == (5, 60, 3)
+    for key in ("S3_CONNECT_TIMEOUT_SECONDS", "S3_READ_TIMEOUT_SECONDS", "S3_MAX_ATTEMPTS"):
+        with monkeypatch.context() as env:
+            env.setenv(key, "0")
+            with pytest.raises(ValidationError, match=key):
+                Settings(_env_file=None)
+    monkeypatch.setenv("S3_MAX_ATTEMPTS", "11")
+    with pytest.raises(ValidationError, match="S3_MAX_ATTEMPTS"):
+        Settings(_env_file=None)

@@ -205,7 +205,7 @@ S3_VERIFY_SSL=true
 
 Uploads smaller than `S3_MULTIPART_THRESHOLD_MB` use a regular object PUT. Larger uploads use multipart upload with `S3_MULTIPART_CHUNK_SIZE_MB` parts, keep memory usage bounded, enforce the same `MAX_FILE_SIZE_MB` limit, and abort an incomplete multipart upload when validation or transfer fails. `overwrite=false` uses S3 conditional writes (`If-None-Match: *`) so a concurrent writer cannot silently replace an object between the existence check and commit. Binary downloads stream directly from the remote object body instead of loading the complete object into RAM.
 
-The S3 object layout hashes logical folder and subfolder identifiers with SHA-256 before building object keys. Filenames remain logical so deterministic listing and cursor pagination still work. Uploaded objects receive a SHA-256 object tag used by metadata endpoints; objects without that tag remain supported and are hashed by streaming their content when metadata is requested.
+The S3 object layout hashes logical folder and subfolder identifiers with SHA-256 before building object keys. Filenames remain logical so deterministic listing and cursor pagination still work. New objects store the SHA-256 digest in S3 user metadata (`x-amz-meta-sha256`) at creation, atomically with the object contents. Multipart uploads pre-hash the spooled upload before initiation and verify the digest during transfer before completion. This requires an additional read of the data beyond the initial buffer, but does not load the entire file into memory. Metadata requests use the digest from `HeadObject` without downloading new objects. Legacy objects with only the old SHA-256 tag (or objects without valid checksum metadata) are hashed from a single streamed `GetObject` response, including its size, content type, and modification time. Old tags are deliberately ignored because they may contain stale checksums. No bucket migration or object-tagging permissions are required for the new implementation. The fallback reads the full object and may increase latency and storage traffic for legacy files. FMS assumes that writers with direct bucket access do not supply false checksum metadata.
 
 S3 listing uses the provider's lexicographic object ordering and `StartAfter` semantics for cursor pages instead of scanning the entire logical folder. The cleanup worker also works with S3 and deletes expired objects under `S3_PREFIX`.
 
@@ -216,9 +216,23 @@ S3_MULTIPART_THRESHOLD_MB=8
 S3_MULTIPART_CHUNK_SIZE_MB=8
 S3_DOWNLOAD_CHUNK_SIZE_KB=1024
 S3_MAX_POOL_CONNECTIONS=32
+S3_CONNECT_TIMEOUT_SECONDS=5
+S3_READ_TIMEOUT_SECONDS=60
+S3_MAX_ATTEMPTS=3
 ```
 
 The API shares one S3 SDK client and HTTP connection pool per application worker. The cleanup process owns a separate client. Both close their owned pools on graceful shutdown. `S3_MAX_POOL_CONNECTIONS` controls the number of connections retained in each SDK pool (default: 32); it is not a concurrency or rate limit. Changes to S3 settings require restarting the affected processes. ASGI hosts must run application lifespan events when S3 is enabled.
+
+S3 requests use the SDK standard retry policy with at most `S3_MAX_ATTEMPTS` attempts (including the initial request). Connection and socket read timeouts are per attempt, not an overall request deadline. No additional application-level upload retries are performed. Before response headers are sent, remote storage failures return a sanitized JSON `detail`:
+
+| HTTP status | Meaning |
+| --- | --- |
+| 502 | Upstream request rejected or failed (including storage credentials, missing bucket, or TLS errors). |
+| 503 | Storage temporarily unavailable, network failure, throttling, or upstream service error. |
+| 504 | Connection/read timeout or upstream timeout. |
+| 409 | Existing file with `overwrite=false`, or concurrent conditional-write conflict. |
+
+Existing missing-object and folder errors remain `404`; FMS authentication and authorization remain `401` and `403`. A provider-side authorization error is not a client API-key error. A provider that returns a generic `404` for `HeadObject` may not distinguish missing buckets from missing objects. If a streamed binary download fails after headers are sent, the transfer is interrupted and the response body is closed; its HTTP status cannot be changed retroactively. Clients should verify the received length or checksum. A timed-out write may have committed remotely, so verify metadata before retrying a write. Multipart abort is best-effort; configure bucket lifecycle rules to expire abandoned multipart uploads. Cleanup reports partial batch failures and retries remaining expired objects in later cycles.
 
 `MIN_FREE_DISK_SPACE_MB` protects only the local filesystem backend and is ignored by S3 storage.
 
