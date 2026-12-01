@@ -9,7 +9,7 @@ from botocore.exceptions import ClientError
 from fastapi import UploadFile
 
 from vsem_fms.app.config import settings
-from vsem_fms.app.exceptions.file_exceptions import FileSizeError, FolderNotFoundError
+from vsem_fms.app.exceptions.file_exceptions import FileSizeError, FolderNotFoundError, StorageUnavailableError
 from vsem_fms.app.storage.s3 import S3StorageBackend
 
 
@@ -388,6 +388,9 @@ def test_s3_client_builder_passes_provider_configuration(monkeypatch):
     assert captured["verify"] is False
     assert captured["config"].s3["addressing_style"] == "path"
     assert captured["config"].max_pool_connections == 48
+    assert captured["config"].connect_timeout == 5
+    assert captured["config"].read_timeout == 60
+    assert captured["config"].retries == {"mode": "standard", "total_max_attempts": 3}
 
 
 def test_s3_backend_round_trip_through_public_http_api(client, s3_backend):
@@ -644,7 +647,7 @@ async def test_s3_multipart_part_failure_aborts_and_preserves_existing_object(s3
         raise ClientError({"Error": {"Code": "InternalError"}}, "UploadPart")
 
     monkeypatch.setattr(sdk, "upload_part", failing_part)
-    with pytest.raises(OSError, match="S3 multipart upload failed"):
+    with pytest.raises(StorageUnavailableError):
         await backend.save_file(_upload_file("same.bin", b"x" * (6 * 1024 * 1024)), "tenant", "project")
     assert sdk.aborted_uploads == ["upload-1"]
     assert sdk.multipart == {}
@@ -676,3 +679,189 @@ async def test_s3_multipart_conditional_commit_preserves_concurrent_writer(s3_ba
     assert await backend.read_file("tenant", "project", "race.bin") == concurrent
     metadata = await backend.get_file_metadata("tenant", "project", "race.bin")
     assert metadata["sha256"] == hashlib.sha256(concurrent).hexdigest()
+
+
+def _provider_failure(code, status):
+    return ClientError(
+        {"Error": {"Code": code, "Message": "PRIVATE-provider-secret"},
+         "ResponseMetadata": {"HTTPStatusCode": status}},
+        "S3Operation",
+    )
+
+
+@pytest.mark.parametrize(
+    "operation,method,path,code,upstream_status,expected",
+    [
+        ("put_object", "POST", "/api/v1/files", "AccessDenied", 403, 502),
+        ("put_object", "POST", "/api/v1/files", "SlowDown", 503, 503),
+        ("list_objects_v2", "GET", "/api/v1/files/tenant/project", "NoSuchBucket", 404, 502),
+        ("list_objects_v2", "GET", "/api/v1/files/tenant/project/metadata", "Throttling", 429, 503),
+        ("head_object", "HEAD", "/api/v1/files/tenant/project/test.bin", "RequestTimeout", 400, 504),
+        ("head_object", "GET", "/api/v1/files/tenant/project/test.bin/metadata", "AccessDenied", 403, 502),
+        ("get_object", "GET", "/api/v1/files/tenant/project/test.bin", "ServiceUnavailable", 503, 503),
+        ("get_object", "GET", "/api/v1/files/tenant/project/test.txt", "RequestTimeout", 400, 504),
+        ("head_object", "DELETE", "/api/v1/files/tenant/project/test.bin", "AccessDenied", 403, 502),
+        ("get_object", "GET", "/api/v1/files/tenant/project/test.bin", "NoSuchKey", 404, 404),
+    ],
+)
+def test_s3_api_errors_are_sanitized(client, s3_backend, monkeypatch, operation, method, path, code, upstream_status, expected):
+    from vsem_fms.app.main import app
+    from vsem_fms.app.storage.dependencies import get_storage_backend
+
+    backend, sdk = s3_backend
+
+    def fail(**kwargs):
+        raise _provider_failure(code, upstream_status)
+
+    monkeypatch.setattr(sdk, operation, fail)
+    monkeypatch.setitem(app.dependency_overrides, get_storage_backend, lambda: backend)
+    kwargs = {"data": {"folder": "tenant", "subfolder": "project"},
+              "files": {"file": ("test.bin", b"data")}} if method == "POST" else {}
+    response = client.request(method, path, headers={"X-Request-ID": "storage-error-test"}, **kwargs)
+    assert response.status_code == expected
+    assert response.headers["X-Request-ID"] == "storage-error-test"
+    assert "PRIVATE-provider-secret" not in response.text
+    if method != "HEAD":
+        assert "detail" in response.json()
+
+
+@pytest.mark.parametrize("kind,expected", [("connect", 504), ("read", 504), ("network", 503), ("credentials", 502), ("tls", 502)])
+def test_s3_transport_errors(client, s3_backend, monkeypatch, kind, expected):
+    from botocore.exceptions import ConnectTimeoutError, ReadTimeoutError, EndpointConnectionError, NoCredentialsError, SSLError
+    from vsem_fms.app.main import app
+    from vsem_fms.app.storage.dependencies import get_storage_backend
+
+    backend, sdk = s3_backend
+    url = "https://private-provider-secret.invalid"
+    errors = {
+        "connect": ConnectTimeoutError(endpoint_url=url),
+        "read": ReadTimeoutError(endpoint_url=url),
+        "network": EndpointConnectionError(endpoint_url=url),
+        "credentials": NoCredentialsError(),
+        "tls": SSLError(endpoint_url=url, error="PRIVATE-provider-secret"),
+    }
+
+    def fail(**kwargs):
+        raise errors[kind]
+
+    monkeypatch.setattr(sdk, "list_objects_v2", fail)
+    monkeypatch.setitem(app.dependency_overrides, get_storage_backend, lambda: backend)
+    response = client.get("/api/v1/files/tenant/project")
+    assert response.status_code == expected
+    assert "private-provider-secret" not in response.text.lower()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("operation", ["inline", "legacy_metadata", "stream"])
+async def test_s3_failed_body_is_closed(s3_backend, monkeypatch, operation):
+    from botocore.exceptions import ReadTimeoutError
+    from vsem_fms.app.exceptions.file_exceptions import StorageTimeoutError
+
+    backend, sdk = s3_backend
+    await backend.save_file(_upload_file("file.txt", b"content"), "tenant", "project")
+    key = next(iter(sdk.objects))
+    sdk.objects[key]["metadata"] = {}
+    original_get = sdk.get_object
+
+    class FailingBody(io.BytesIO):
+        def read(self, *args):
+            if operation == "stream" and self.tell() == 0:
+                return super().read(1)
+            raise ReadTimeoutError(endpoint_url="https://private-provider-secret.invalid")
+
+    body = FailingBody(b"content")
+
+    def get(**kwargs):
+        result = original_get(**kwargs)
+        result["Body"].close()
+        result["Body"] = body
+        return result
+
+    monkeypatch.setattr(sdk, "get_object", get)
+    with pytest.raises(StorageTimeoutError, match="timed out"):
+        if operation == "inline":
+            await backend.read_file("tenant", "project", "file.txt")
+        elif operation == "legacy_metadata":
+            await backend.get_file_metadata("tenant", "project", "file.txt")
+        else:
+            download = await backend.get_download("tenant", "project", "file.txt")
+            received = []
+            async for chunk in download.stream:
+                received.append(chunk)
+    if operation == "stream":
+        assert received == [b"c"]
+    assert body.closed
+
+
+@pytest.mark.anyio
+async def test_s3_partial_cleanup_failure_is_reported(s3_backend, monkeypatch):
+    from vsem_fms.app.exceptions.file_exceptions import StorageBackendError
+
+    backend, sdk = s3_backend
+    await backend.save_file(_upload_file("old.txt", b"old"), "tenant", "project")
+    key = next(iter(sdk.objects))
+    sdk.objects[key]["last_modified"] = datetime.now(timezone.utc) - timedelta(days=30)
+    monkeypatch.setattr(sdk, "delete_objects", lambda **kwargs: {"Errors": [{"Key": key, "Code": "AccessDenied"}]})
+    with pytest.raises(StorageBackendError):
+        await backend.cleanup_old_files()
+    assert key in sdk.objects
+
+
+def test_s3_conditional_conflict_is_not_reported_as_existing_file(client, s3_backend, monkeypatch):
+    from vsem_fms.app.main import app
+    from vsem_fms.app.storage.dependencies import get_storage_backend
+
+    backend, sdk = s3_backend
+
+    def fail(**kwargs):
+        assert kwargs["IfNoneMatch"] == "*"
+        raise _provider_failure("ConditionalRequestConflict", 409)
+
+    monkeypatch.setattr(sdk, "put_object", fail)
+    monkeypatch.setitem(app.dependency_overrides, get_storage_backend, lambda: backend)
+    response = client.post("/api/v1/files", data={"folder": "tenant", "subfolder": "project", "overwrite": "false"}, files={"file": ("test.bin", b"data")})
+    assert response.status_code == 409
+    assert response.json() == {"detail": "Concurrent storage operation conflict."}
+
+
+@pytest.mark.anyio
+async def test_s3_abort_failure_does_not_mask_original_error(s3_backend, monkeypatch):
+    from botocore.exceptions import ReadTimeoutError
+    from vsem_fms.app.exceptions.file_exceptions import StorageTimeoutError
+
+    backend, sdk = s3_backend
+    await backend.save_file(_upload_file("same.bin", b"original"), "tenant", "project")
+
+    def fail_part(**kwargs):
+        raise ReadTimeoutError(endpoint_url="https://private-provider-secret.invalid")
+
+    def fail_abort(**kwargs):
+        raise _provider_failure("AccessDenied", 403)
+
+    monkeypatch.setattr(sdk, "upload_part", fail_part)
+    monkeypatch.setattr(sdk, "abort_multipart_upload", fail_abort)
+    with pytest.raises(StorageTimeoutError):
+        await backend.save_file(_upload_file("same.bin", b"x" * (6 * 1024 * 1024)), "tenant", "project")
+    assert await backend.read_file("tenant", "project", "same.bin") == b"original"
+
+
+def test_s3_provider_message_is_not_written_to_application_log(client, s3_backend, monkeypatch):
+    from loguru import logger
+    from vsem_fms.app.main import app
+    from vsem_fms.app.storage.dependencies import get_storage_backend
+
+    backend, sdk = s3_backend
+    messages = []
+
+    def fail(**kwargs):
+        raise _provider_failure("AccessDenied", 403)
+
+    monkeypatch.setattr(sdk, "list_objects_v2", fail)
+    monkeypatch.setitem(app.dependency_overrides, get_storage_backend, lambda: backend)
+    sink = logger.add(messages.append, format="{message} {extra}", diagnose=False)
+    try:
+        assert client.get("/api/v1/files/tenant/project").status_code == 502
+    finally:
+        logger.remove(sink)
+    assert any("S3 storage operation failed" in message for message in messages)
+    assert all("PRIVATE-provider-secret" not in message for message in messages)

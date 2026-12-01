@@ -6,20 +6,58 @@ from functools import partial
 from typing import Any
 
 import boto3
-from anyio import to_thread
+from anyio import CancelScope, to_thread
 from botocore.config import Config
-from botocore.exceptions import ClientError
+from botocore.exceptions import (
+    BotoCoreError, ClientError, ConnectTimeoutError, ReadTimeoutError,
+    ConnectionError as SDKConnectionError, HTTPClientError, IncompleteReadError,
+    SSLError,
+)
 from fastapi import UploadFile
 from loguru import logger
 
 from vsem_fms.app.config import settings
-from vsem_fms.app.exceptions.file_exceptions import FileSizeError, FolderNotFoundError
+from vsem_fms.app.exceptions.file_exceptions import (
+    FileSizeError, FolderNotFoundError, StorageBackendError, StorageConflictError,
+    StorageTimeoutError, StorageUnavailableError,
+)
 from vsem_fms.app.storage.base import StorageBackend, StorageDownload
 
 
 _SHA256_METADATA_KEY = "sha256"
 _NOT_FOUND_CODES = {"404", "NoSuchKey", "NotFound"}
 _PRECONDITION_FAILED_CODES = {"412", "PreconditionFailed"}
+_TIMEOUT_CODES = {"RequestTimeout", "RequestTimeoutException", "408", "504"}
+_TRANSIENT_CODES = {
+    "SlowDown", "Throttling", "ThrottlingException", "TooManyRequestsException",
+    "RequestLimitExceeded", "ServiceUnavailable", "InternalError", "InternalFailure",
+    "OperationAborted", "429", "500", "502", "503",
+}
+
+
+def _translate_sdk_error(exc: Exception, operation: str) -> StorageBackendError:
+    """Classify upstream failures without logging provider messages or URLs."""
+    if isinstance(exc, ClientError):
+        code = str(exc.response.get("Error", {}).get("Code", ""))
+        status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+        if code in _TIMEOUT_CODES or status in (408, 504):
+            error = StorageTimeoutError()
+        elif code in _TRANSIENT_CODES or status in (429, 500, 502, 503):
+            error = StorageUnavailableError()
+        else:
+            error = StorageBackendError()
+    elif isinstance(exc, (ConnectTimeoutError, ReadTimeoutError, TimeoutError)):
+        error = StorageTimeoutError()
+    elif isinstance(exc, SSLError):
+        error = StorageBackendError()
+    elif isinstance(exc, (SDKConnectionError, HTTPClientError, IncompleteReadError, OSError)):
+        error = StorageUnavailableError()
+    else:
+        error = StorageBackendError()
+    logger.bind(storage_operation=operation, storage_error=type(error).__name__).warning(
+        "S3 storage operation failed"
+    )
+    return error
 
 
 class S3StorageBackend(StorageBackend):
@@ -47,6 +85,9 @@ class S3StorageBackend(StorageBackend):
             "config": Config(
                 s3={"addressing_style": settings.S3_ADDRESSING_STYLE},
                 max_pool_connections=settings.S3_MAX_POOL_CONNECTIONS,
+                connect_timeout=settings.S3_CONNECT_TIMEOUT_SECONDS,
+                read_timeout=settings.S3_READ_TIMEOUT_SECONDS,
+                retries={"mode": "standard", "total_max_attempts": settings.S3_MAX_ATTEMPTS},
             ),
             "verify": settings.S3_VERIFY_SSL,
         }
@@ -59,11 +100,27 @@ class S3StorageBackend(StorageBackend):
             client_kwargs["aws_secret_access_key"] = settings.S3_SECRET_KEY
         if settings.S3_SESSION_TOKEN:
             client_kwargs["aws_session_token"] = settings.S3_SESSION_TOKEN
-        return boto3.client(**client_kwargs)
+        try:
+            return boto3.client(**client_kwargs)
+        except (BotoCoreError, ClientError, OSError) as exc:
+            raise _translate_sdk_error(exc, "create_client") from None
 
     async def _call(self, method_name: str, **kwargs: Any) -> Any:
         method = getattr(self.client, method_name)
-        return await to_thread.run_sync(partial(method, **kwargs))
+        try:
+            return await to_thread.run_sync(partial(method, **kwargs))
+        except ClientError as exc:
+            code = self._error_code(exc)
+            if method_name in {"head_object", "get_object"} and code in _NOT_FOUND_CODES:
+                raise FileNotFoundError("Object not found") from None
+            if kwargs.get("IfNoneMatch") == "*":
+                if code in _PRECONDITION_FAILED_CODES:
+                    raise FileExistsError("Object already exists") from None
+                if code in {"409", "ConditionalRequestConflict"}:
+                    raise StorageConflictError() from None
+            raise _translate_sdk_error(exc, method_name) from None
+        except (BotoCoreError, OSError) as exc:
+            raise _translate_sdk_error(exc, method_name) from None
 
     @staticmethod
     def _validate_filename(filename: str | None) -> str:
@@ -92,46 +149,41 @@ class S3StorageBackend(StorageBackend):
     def _error_code(exc: ClientError) -> str:
         return str(exc.response.get("Error", {}).get("Code", ""))
 
-    @classmethod
-    def _is_not_found(cls, exc: ClientError) -> bool:
-        return cls._error_code(exc) in _NOT_FOUND_CODES
-
-    @classmethod
-    def _is_precondition_failed(cls, exc: ClientError) -> bool:
-        return cls._error_code(exc) in _PRECONDITION_FAILED_CODES
-
     async def _object_exists(self, key: str) -> bool:
         try:
             await self._call("head_object", Bucket=self.bucket, Key=key)
             return True
-        except ClientError as exc:
-            if self._is_not_found(exc):
-                return False
-            raise
+        except FileNotFoundError:
+            return False
 
     async def _get_object(self, key: str) -> dict[str, Any]:
-        try:
-            return await self._call("get_object", Bucket=self.bucket, Key=key)
-        except ClientError as exc:
-            if self._is_not_found(exc):
-                raise FileNotFoundError(key) from exc
-            raise
+        return await self._call("get_object", Bucket=self.bucket, Key=key)
 
     async def _close_body(self, body: Any) -> None:
         close = getattr(body, "close", None)
         if close is not None:
-            await to_thread.run_sync(close)
+            with CancelScope(shield=True):
+                try:
+                    await to_thread.run_sync(close)
+                except Exception:
+                    logger.warning("Failed to close S3 response body")
+
+    async def _read_body_chunk(self, body: Any, *args: int) -> bytes:
+        try:
+            return await to_thread.run_sync(body.read, *args)
+        except (BotoCoreError, ClientError, OSError) as exc:
+            raise _translate_sdk_error(exc, "read_object_body") from None
 
     async def _read_body(self, body: Any) -> bytes:
         try:
-            return await to_thread.run_sync(body.read)
+            return await self._read_body_chunk(body)
         finally:
             await self._close_body(body)
 
     async def _iter_body(self, body: Any) -> AsyncIterator[bytes]:
         try:
             while True:
-                chunk = await to_thread.run_sync(body.read, self.download_chunk_size)
+                chunk = await self._read_body_chunk(body, self.download_chunk_size)
                 if not chunk:
                     break
                 yield chunk
@@ -244,15 +296,16 @@ class S3StorageBackend(StorageBackend):
                 complete_kwargs["IfNoneMatch"] = "*"
             await self._call("complete_multipart_upload", **complete_kwargs)
         except BaseException:
-            try:
-                await self._call(
-                    "abort_multipart_upload",
-                    Bucket=self.bucket,
-                    Key=key,
-                    UploadId=upload_id,
-                )
-            except Exception:
-                logger.exception("Failed to abort S3 multipart upload for '{}'", key)
+            with CancelScope(shield=True):
+                try:
+                    await self._call(
+                        "abort_multipart_upload",
+                        Bucket=self.bucket,
+                        Key=key,
+                        UploadId=upload_id,
+                    )
+                except Exception:
+                    logger.warning("Failed to abort S3 multipart upload")
             raise
 
     async def save_file(
@@ -283,18 +336,13 @@ class S3StorageBackend(StorageBackend):
             )
             if not chunk:
                 sha256 = digest.hexdigest()
-                try:
-                    await self._put_small_object(
-                        key=key,
-                        body=bytes(initial),
-                        content_type=content_type,
-                        digest=sha256,
-                        overwrite=overwrite,
-                    )
-                except ClientError as exc:
-                    if self._is_precondition_failed(exc):
-                        raise FileExistsError(f"File {filename} already exists") from exc
-                    raise OSError(f"S3 upload failed for {key}") from exc
+                await self._put_small_object(
+                    key=key,
+                    body=bytes(initial),
+                    content_type=content_type,
+                    digest=sha256,
+                    overwrite=overwrite,
+                )
                 logger.info("File saved successfully: '{}'", filename)
                 return
             initial.extend(chunk)
@@ -313,23 +361,16 @@ class S3StorageBackend(StorageBackend):
                 break
         await file.seek(total_size)
 
-        try:
-            await self._multipart_upload(
-                file=file,
-                key=key,
-                initial_buffer=initial,
-                content_type=content_type,
-                digest=digest,
-                total_size=total_size,
-                overwrite=overwrite,
-                expected_sha256=expected_digest.hexdigest(),
-            )
-        except FileSizeError:
-            raise
-        except ClientError as exc:
-            if self._is_precondition_failed(exc):
-                raise FileExistsError(f"File {filename} already exists") from exc
-            raise OSError(f"S3 multipart upload failed for {key}") from exc
+        await self._multipart_upload(
+            file=file,
+            key=key,
+            initial_buffer=initial,
+            content_type=content_type,
+            digest=digest,
+            total_size=total_size,
+            overwrite=overwrite,
+            expected_sha256=expected_digest.hexdigest(),
+        )
 
         logger.info("File saved successfully: '{}'", filename)
 
@@ -437,7 +478,7 @@ class S3StorageBackend(StorageBackend):
         digest = hashlib.sha256()
         try:
             while True:
-                chunk = await to_thread.run_sync(body.read, self.download_chunk_size)
+                chunk = await self._read_body_chunk(body, self.download_chunk_size)
                 if not chunk:
                     break
                 digest.update(chunk)
@@ -457,12 +498,7 @@ class S3StorageBackend(StorageBackend):
 
     async def get_file_metadata(self, folder: str, subfolder: str, filename: str) -> dict[str, object]:
         key = self._object_key(folder, subfolder, filename)
-        try:
-            head = await self._call("head_object", Bucket=self.bucket, Key=key)
-        except ClientError as exc:
-            if self._is_not_found(exc):
-                raise FileNotFoundError(key) from exc
-            raise
+        head = await self._call("head_object", Bucket=self.bucket, Key=key)
         sha256 = self._metadata_sha256(head)
         if sha256 is None:
             # Legacy tags may have been attached to the wrong object by an
@@ -529,7 +565,12 @@ class S3StorageBackend(StorageBackend):
             )
             # Quiet mode normally omits Deleted entries, so count requested keys
             # unless S3 explicitly reports per-object errors.
-            errors = {item.get("Key") for item in result.get("Errors", [])}
-            deleted += sum(1 for item in batch if item["Key"] not in errors)
+            errors = result.get("Errors", [])
+            if errors:
+                logger.bind(failed_objects=len(errors)).warning("S3 retention batch partially failed")
+                # Do not silently report a successful cleanup cycle. The next
+                # cycle will list remaining expired objects again.
+                raise StorageBackendError()
+            deleted += len(batch)
 
         return deleted

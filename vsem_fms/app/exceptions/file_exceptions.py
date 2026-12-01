@@ -74,3 +74,25 @@ class InsufficientStorageError(FileOperationError):
         )
         self.free_bytes = free_bytes
         self.required_free_bytes = required_free_bytes
+
+
+class StorageBackendError(FileOperationError):
+    """Sanitized failure reported by a remote storage backend."""
+
+    def __init__(self, detail: str = "Storage backend request failed."):
+        super().__init__(detail)
+
+
+class StorageUnavailableError(StorageBackendError):
+    def __init__(self):
+        super().__init__("Storage backend temporarily unavailable.")
+
+
+class StorageTimeoutError(StorageBackendError):
+    def __init__(self):
+        super().__init__("Storage backend request timed out.")
+
+
+class StorageConflictError(StorageBackendError):
+    def __init__(self):
+        super().__init__("Concurrent storage operation conflict.")

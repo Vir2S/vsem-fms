@@ -2,11 +2,20 @@
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-11-27
+
+### Added
+
+- Added opt-in real MinIO integration tests and a dedicated pull-request CI job covering conditional writes, multipart uploads, checksums, downloads, pagination, legacy objects, and retention. Docker builds require both test jobs to pass.
+
 ### Changed
 
+- Version bumped to `1.1.1`.
 - Run CI on pull requests only, removing the separate push trigger to avoid duplicate checks.
 
 ### Fixed
+
+- Normalize S3 failures into sanitized HTTP 502/503/504 responses, preserve conditional-write conflicts, configure SDK retries and timeouts, and close streaming bodies and abort incomplete multipart uploads on failure. Report partial retention cleanup failures instead of silently treating them as success.
 
 - Reuse one S3 SDK client and configurable HTTP connection pool per API worker, and close owned clients during API and cleanup worker shutdown.
 

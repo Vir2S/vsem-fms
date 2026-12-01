@@ -216,9 +216,23 @@ S3_MULTIPART_THRESHOLD_MB=8
 S3_MULTIPART_CHUNK_SIZE_MB=8
 S3_DOWNLOAD_CHUNK_SIZE_KB=1024
 S3_MAX_POOL_CONNECTIONS=32
+S3_CONNECT_TIMEOUT_SECONDS=5
+S3_READ_TIMEOUT_SECONDS=60
+S3_MAX_ATTEMPTS=3
 ```
 
 The API shares one S3 SDK client and HTTP connection pool per application worker. The cleanup process owns a separate client. Both close their owned pools on graceful shutdown. `S3_MAX_POOL_CONNECTIONS` controls the number of connections retained in each SDK pool (default: 32); it is not a concurrency or rate limit. Changes to S3 settings require restarting the affected processes. ASGI hosts must run application lifespan events when S3 is enabled.
+
+S3 requests use the SDK standard retry policy with at most `S3_MAX_ATTEMPTS` attempts (including the initial request). Connection and socket read timeouts are per attempt, not an overall request deadline. No additional application-level upload retries are performed. Before response headers are sent, remote storage failures return a sanitized JSON `detail`:
+
+| HTTP status | Meaning |
+| --- | --- |
+| 502 | Upstream request rejected or failed (including storage credentials, missing bucket, or TLS errors). |
+| 503 | Storage temporarily unavailable, network failure, throttling, or upstream service error. |
+| 504 | Connection/read timeout or upstream timeout. |
+| 409 | Existing file with `overwrite=false`, or concurrent conditional-write conflict. |
+
+Existing missing-object and folder errors remain `404`; FMS authentication and authorization remain `401` and `403`. A provider-side authorization error is not a client API-key error. A provider that returns a generic `404` for `HeadObject` may not distinguish missing buckets from missing objects. If a streamed binary download fails after headers are sent, the transfer is interrupted and the response body is closed; its HTTP status cannot be changed retroactively. Clients should verify the received length or checksum. A timed-out write may have committed remotely, so verify metadata before retrying a write. Multipart abort is best-effort; configure bucket lifecycle rules to expire abandoned multipart uploads. Cleanup reports partial batch failures and retries remaining expired objects in later cycles.
 
 `MIN_FREE_DISK_SPACE_MB` protects only the local filesystem backend and is ignored by S3 storage.
 
