@@ -21,7 +21,7 @@ from vsem_fms.app.exceptions.file_exceptions import (
     FileSizeError, FolderNotFoundError, StorageBackendError, StorageConflictError,
     StorageTimeoutError, StorageUnavailableError,
 )
-from vsem_fms.app.storage.base import StorageBackend, StorageDownload
+from vsem_fms.app.storage.base import FolderUsage, StorageBackend, StorageDownload
 
 
 _SHA256_METADATA_KEY = "sha256"
@@ -155,6 +155,12 @@ class S3StorageBackend(StorageBackend):
             return True
         except FileNotFoundError:
             return False
+
+    async def check_ready(self) -> None:
+        """Check access to the configured prefix without writing remote objects."""
+        await self._call(
+            "list_objects_v2", Bucket=self.bucket, Prefix=self._cleanup_prefix(), MaxKeys=1,
+        )
 
     async def _get_object(self, key: str) -> dict[str, Any]:
         return await self._call("get_object", Bucket=self.bucket, Key=key)
@@ -307,6 +313,40 @@ class S3StorageBackend(StorageBackend):
                 except Exception:
                     logger.warning("Failed to abort S3 multipart upload")
             raise
+
+    async def get_folder_usage(
+        self, folder: str, *, target: tuple[str, str] | None = None,
+    ) -> FolderUsage:
+        """Sum current object sizes across every page of the parent prefix."""
+        prefix = f"{self._cleanup_prefix()}{self._hash_segment(folder)}/"
+        target_key = self._object_key(folder, *target) if target is not None else None
+        used = replaced = 0
+        exists = False
+        after: str | None = None
+        while True:
+            kwargs: dict[str, Any] = {"Bucket": self.bucket, "Prefix": prefix, "MaxKeys": 1000}
+            # Advance by key, not by offset: retention can remove earlier keys
+            # between pages. This assumes a general-purpose, ordered S3 listing.
+            if after is not None:
+                kwargs["StartAfter"] = after
+            response = await self._call("list_objects_v2", **kwargs)
+            previous = after
+            for item in response.get("Contents", []):
+                key = item.get("Key")
+                size = item.get("Size")
+                if (not isinstance(key, str) or not key.startswith(prefix)
+                        or (after is not None and key <= after)
+                        or not isinstance(size, int) or size < 0):
+                    raise StorageBackendError("Invalid storage quota listing.")
+                after = key
+                used += size
+                if key == target_key:
+                    replaced += size
+                    exists = True
+            if not response.get("IsTruncated"):
+                return FolderUsage(used, replaced, exists)
+            if after == previous:
+                raise StorageBackendError("Storage quota listing did not complete.")
 
     async def save_file(
         self,

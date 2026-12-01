@@ -387,3 +387,5 @@ cython_debug/
 # Docker Compose runtime data
 /storage/
 /logs/
+# Monitoring credentials (never commit plaintext API keys or passwords)
+/monitoring/secrets/

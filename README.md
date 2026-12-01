@@ -59,9 +59,116 @@ Every HTTP response includes an `X-Request-ID` header. If the client sends its o
 
 `LOG_FORMAT=json` (default) writes structured JSON logs to stdout and `app.log`. Set `LOG_FORMAT=text` for human-readable local logs. Request completion events include the HTTP method, path, status code, duration in milliseconds, client IP, request ID, and authenticated API client identity when available.
 
+## Prometheus metrics
+
+Set `METRICS_ENABLED=true` and restart the API to enable `GET /metrics` (disabled by default). Use an admin-scoped API key; file-only keys cannot scrape metrics. The endpoint is excluded from its own counters.
+
+```bash
+curl -H "X-API-Key: $FMS_METRICS_API_KEY" http://localhost:5000/metrics
+```
+
+Example Prometheus scrape configuration (mount a secret file containing the admin API key in Prometheus, and use HTTPS when scraping over an untrusted network):
+
+```yaml
+scrape_configs:
+  - job_name: vsem-fms
+    metrics_path: /metrics
+    http_headers:
+      X-API-Key:
+        files: [/run/secrets/fms_metrics_api_key]
+    static_configs:
+      - targets: ["vsem-fms:5000"]
+```
+
+| Metric | Labels | Meaning |
+| --- | --- | --- |
+| `fms_http_requests_total` | method, route, status, outcome | Request count; outcome is `completed` or `aborted` |
+| `fms_http_request_duration_seconds` | method, route | Histogram of request lifetime, including streamed response delivery |
+| `fms_http_requests_in_progress` | none | Active HTTP requests |
+| `fms_http_request_body_bytes_total` | method, route | Body bytes consumed by the ASGI application |
+| `fms_http_response_body_bytes_total` | method, route | Body bytes handed to the ASGI server |
+
+Labels contain registered route templates, not raw URLs, filenames, client IDs or secrets. Unmatched requests use `__unmatched__`, unrecognized methods use `OTHER`. `status=0` means no response headers were sent before cancellation or an incomplete response; unhandled exceptions before headers are counted as aborted 500s. A stream interrupted after headers keeps its original status and has outcome `aborted`. Byte counters measure ASGI body messages, not network traffic, headers, or server-offloaded file transfers. The outer framework-generated 500 response body is not counted. Histograms include aborted requests. Metrics are process-local and reset on restart; scrape each single-worker replica separately. Multi-worker aggregation and cleanup-worker/storage-operation metrics are not included.
+
+## Optional Grafana monitoring stack
+
+Requires Docker Compose 2.23.1 or later. The normal `docker compose up -d --build` does not start monitoring. The overlay enables the authenticated metrics endpoint and adds Prometheus and Grafana OSS; no extra Python dependencies are needed.
+
+From the repository root, first configure `.env` with valid API credentials as described above. Prepare two private secret files (do not put plaintext credentials in Git or in the dashboard JSON):
+
+```bash
+mkdir -p monitoring/secrets
+chmod 700 monitoring/secrets
+# Enter a configured admin-scoped FMS key (prefer a dedicated admin key).
+read -r -s -p 'FMS metrics API key: ' metrics_key; printf '\n'
+printf '%s' "$metrics_key" > monitoring/secrets/fms_metrics_api_key
+unset metrics_key
+# Generate a strong Grafana initial admin password.
+python -c 'import secrets; print(secrets.token_urlsafe(32), end="")' > monitoring/secrets/grafana_admin_password
+chmod 444 monitoring/secrets/fms_metrics_api_key monitoring/secrets/grafana_admin_password
+```
+
+Use Bash for the example. The directory is private (`0700`); the files are readable by the non-root container users because file-based Compose secrets use bind mounts and may not support changing file ownership or modes. Restrict access to the host and Docker daemon. Keep the secret files without trailing newlines. The API key must already be configured in FMS; the stack does not provision an API key automatically. The key requires `admin`, which also grants file access within its configured scope; protect it accordingly. The Grafana password is used only when initializing a new Grafana database; change an existing admin password through Grafana rather than overwriting its secret file.
+
+Start the full stack:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.monitoring.yml up -d --build
+```
+
+- Grafana: `http://127.0.0.1:3000`, user `admin`, password stored in `monitoring/secrets/grafana_admin_password`. Open **VSEM FMS / VSEM FMS — HTTP Overview**.
+- Prometheus: `http://127.0.0.1:9090/targets`; `vsem-fms` should be UP after the first successful scrape.
+- The scrape target automatically follows Compose's `SERVER_PORT` (default 5000). Scrapes run every 15 seconds using `X-API-Key` read from the mounted secret. Both monitoring interfaces bind to loopback by default. Do not expose the unauthenticated Prometheus UI directly to the Internet; use SSH tunneling or an authenticated TLS proxy. The internal scrape uses HTTP on the Docker network; use TLS for an untrusted network.
+- Optional settings in `.env`: `FMS_GRAFANA_PORT`, `FMS_PROMETHEUS_PORT`, `FMS_PROMETHEUS_RETENTION` (15d), `FMS_PROMETHEUS_RETENTION_SIZE` (2GB), `FMS_GRAFANA_IMAGE` and `FMS_PROMETHEUS_IMAGE`. Image tags are pinned but can be overridden for upgrades. Retention size applies to TSDB blocks; allow additional disk capacity for the WAL and head data.
+
+The provisioned dashboard contains scrape availability, requests/sec, 5xx percentage, p50/p95/p99 latency, active requests, body throughput, 429/507 rejection rates, aborted responses and traffic by route. It uses the existing process-local metrics; it does not show folder usage, provider latency, cleanup-worker metrics or independently probe storage readiness. Scrape UP means metrics are reachable, not that storage is ready. A `507` may indicate a folder quota or low disk space. Wait for at least two scrapes and generate requests before expecting rate/latency charts; some panels intentionally show no data when there is no traffic. Dashboard provisioning is read-only; edit the versioned JSON and let provisioning reload it. No alert delivery is configured.
+
+Validate the running stack and all dashboard PromQL expressions (set the corresponding port environment variables in the shell if using non-default ports):
+
+```bash
+python monitoring/smoke.py
+```
+
+The smoke check requires the original Grafana admin credentials on a fresh stack. CI runs it with temporary secrets, alongside `promtool check config`. To rotate the metrics key, update FMS authentication and the secret file, then recreate the API and Prometheus containers. To stop only monitoring and preserve the main API and stored data:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.monitoring.yml stop prometheus grafana
+```
+
+Use the same two-file Compose command with `down` to stop the whole stack. Named monitoring volumes preserve metrics and Grafana data; do not use `down -v` unless you intentionally want to delete them.
+
+## Health and readiness probes
+
+| Endpoint | Success | Failure | Purpose |
+| --- | --- | --- | --- |
+| `GET /api/v1/ping` | `200 {"ping":"pong"}` | HTTP connection failure | Legacy check (unchanged) |
+| `GET /api/v1/health/live` | `200 {"status":"alive"}` | HTTP connection failure | Process liveness, independent of storage |
+| `GET /api/v1/health/ready` | `200 {"status":"ready"}` | `503 {"status":"not_ready"}` | Storage readiness |
+
+These endpoints are public, expose no storage details and are suitable for infrastructure probes. Restrict their network exposure as appropriate. Responses from the new endpoints are not cacheable. Local readiness creates the storage root if missing, checks free space against `MIN_FREE_DISK_SPACE_MB`, lists the directory and writes/reads a disposable temporary file (no persistent probe file). It does not verify every existing subdirectory. S3 readiness lists at most one object under `S3_PREFIX`, using the shared SDK client; it requires `s3:ListBucket` permission for the prefix. It verifies listing access, not object write/delete permissions. Empty storage is ready. Neither probe verifies full end-to-end durability.
+
+`READINESS_TIMEOUT_SECONDS` (default `3.0`, range `0.1`–`30`) bounds the HTTP readiness wait. Concurrent probes share a single in-flight storage check per application. A timed-out HTTP check does not cancel the underlying blocking SDK/filesystem operation; subsequent probes reuse it until it finishes. SDK timeouts/retries still apply. Shutdown drains an outstanding check before closing the client, so a slow storage operation can delay graceful shutdown. Completed results are not cached.
+
+Docker's image health check uses liveness so an upstream storage outage does not trigger an infrastructure restart loop. Compose's cleanup dependency therefore waits for API liveness, not storage readiness. Use readiness for traffic routing, for example in a Kubernetes container spec (adjust the port and probe timeout to match configuration):
+
+```yaml
+livenessProbe:
+  httpGet:
+    path: /api/v1/health/live
+    port: 5000
+  periodSeconds: 30
+  timeoutSeconds: 3
+readinessProbe:
+  httpGet:
+    path: /api/v1/health/ready
+    port: 5000
+  periodSeconds: 10
+  timeoutSeconds: 5
+```
+
 ## API authentication
 
-Protected endpoints require the `X-API-Key` header. The `/api/v1/ping` health endpoint remains public.
+Protected endpoints require the `X-API-Key` header. The legacy `/api/v1/ping` and the new `/api/v1/health/live` and `/api/v1/health/ready` endpoints are public.
 
 The legacy `API_KEY` setting is still supported and is treated as an unrestricted admin credential so existing deployments continue to work. For multiple clients, use `API_KEYS`, which stores only SHA-256 hashes and supports per-key permissions, revocation, and logical-folder restrictions. Both mechanisms may coexist during a rotation or migration.
 
@@ -94,6 +201,102 @@ curl -H "X-API-Key: <client-secret>" \
   http://localhost:5000/api/v1/files/crm/contracts
 ```
 
+## API key rate limiting
+
+Set `RATE_LIMIT_REQUESTS_PER_MINUTE` to enable a rolling 60-second request budget
+for each authenticated key, including the legacy admin key. The default is `0`
+(unlimited). A scoped key may override the default with the optional integer
+`rate_limit_requests_per_minute` field in its `API_KEYS` record. Omit the field
+or set it to `null` to inherit the default; use `0` for an unlimited key.
+Both limits accept values from 0 to 100,000 inclusive.
+
+```dotenv
+RATE_LIMIT_REQUESTS_PER_MINUTE=120
+```
+
+For example, add `"rate_limit_requests_per_minute": 30` to a client record to
+allow 30 authenticated file requests in any rolling 60-second interval. All
+file operations and quota usage requests share the key's budget, including failed operations that reach
+the authorization dependency (scope or folder denials, storage errors, etc.).
+Unknown, missing, and disabled credentials do not consume a budget. Health,
+ping, documentation, and admin-authenticated Prometheus scrapes are exempt.
+
+When the budget is exhausted, the API responds with `429 Too Many Requests`,
+`{"detail":"API key rate limit exceeded"}`, and a `Retry-After` header containing
+the minimum whole seconds to wait before another attempt. Rejected requests do
+not extend the window. Concurrent requests are admitted atomically. Existing
+HTTP request metrics include file requests rejected with 429.
+
+Limits are in memory, per application worker, and reset on process restart.
+They are not shared across workers or replicas; use an external gateway or
+shared limiter for deployment-wide quotas. Restart the service after changing
+configuration. This is a request admission limit, not a concurrent-upload or
+bandwidth limit. FastAPI may parse multipart bodies before authorization, so
+use ingress body-size and rate limits to protect against unauthenticated traffic
+and upload buffering. No Redis or additional dependency is required.
+
+## Storage quotas
+
+Optional per-folder quotas limit stored payload bytes across all subfolders of
+an exact logical parent folder, independent of which authenticated key performs
+an upload. The default empty map leaves all folders unlimited. Values are
+non-negative integer **bytes**; `0` allows only zero-byte files. Configure and
+restart the service:
+
+```dotenv
+STORAGE_FOLDER_QUOTAS_BYTES={"crm":1073741824,"documents":5368709120}
+```
+
+The API measures the parsed upload and scans the current stored sizes before
+writing. No file contents are downloaded for quota accounting. The check credits
+bytes replaced by an overwrite (including local legacy filenames) and leaves
+existing content untouched when the projected total exceeds the quota. A
+rejected upload returns HTTP `507 Insufficient Storage` with
+`{"detail":"Storage folder quota exceeded."}`. An existing destination with
+`overwrite=false` returns `409`; the independent maximum file size check still
+returns `400`. A successful deletion or retention cleanup frees quota on the
+next scan. Reducing a configured limit below current usage never deletes data;
+delete files or replace them with a size that brings the total within the limit.
+
+Inspect usage (requires an admin key with access to the entire parent folder):
+
+```bash
+curl -H "X-API-Key: <admin-secret>" \
+  http://localhost:5000/api/v1/quotas/crm
+```
+
+```json
+{"folder":"crm","used_bytes":256,"limit_bytes":1073741824,"remaining_bytes":1073741568}
+```
+
+For an unlimited folder, `limit_bytes` and `remaining_bytes` are `null`.
+Remaining bytes are clamped to zero when current usage exceeds a lowered limit.
+An unknown folder has zero usage. Subfolder-scoped keys cannot inspect the
+parent folder's aggregate usage. The endpoint consumes the normal per-key
+request budget.
+
+**Deployment limits:** quota check-and-write and API deletion are serialized
+per folder within a single API worker/event loop. To enforce quotas, run one
+API worker and one replica per managed storage namespace (the default Compose
+configuration), and do not write directly to that namespace outside the service.
+There is no distributed transaction or shared lock between workers/replicas.
+Retention deletion can make an in-progress scan conservatively overestimate
+usage. S3 accounting requires strongly consistent, lexicographically ordered
+`ListObjectsV2` with `StartAfter`; it counts current objects, not noncurrent
+versions, multipart parts, or provider overhead. A remote write with an
+ambiguous timeout can still commit later; reconcile actual usage before
+retrying and do not treat this mechanism as a distributed hard quota. Local
+accounting counts regular files under the hashed parent/subfolder layout,
+including legacy files and any leftover temporary upload files. It does not
+measure filesystem allocation overhead or temporary multipart request spooling.
+
+The scan is proportional to the number of stored files or S3 objects in the
+folder. The quota lock is held through the upload to prevent competing requests
+from spending the same available capacity; different folders remain independent.
+No new database, Redis, or third-party dependency is required. Configure ingress
+body limits and the existing disk reserve separately; quotas do not constrain
+request-body spooling before admission.
+
 ## File API
 
 | Method | Endpoint | Description |
@@ -105,6 +308,7 @@ curl -H "X-API-Key: <client-secret>" \
 | `HEAD` | `/api/v1/files/{folder}/{subfolder}/{filename}` | Retrieve file metadata as headers |
 | `GET` | `/api/v1/files/{folder}/{subfolder}/{filename}/metadata` | Retrieve file metadata as JSON |
 | `DELETE` | `/api/v1/files/{folder}/{subfolder}/{filename}` | Delete a file |
+| `GET` | `/api/v1/quotas/{folder}` | Inspect parent-folder storage usage (admin) |
 
 ### Upload
 
@@ -264,7 +468,7 @@ docker compose ps
 docker compose logs -f vsem-fms
 ```
 
-Logs are bind-mounted to `./logs`. With `STORAGE_BACKEND=local`, files are bind-mounted to `./storage`; with `STORAGE_BACKEND=s3`, that storage mount is unused and file data lives in the configured bucket. A dedicated cleanup service periodically removes files or objects older than `MAX_FILE_AGE_HOURS`. Local uploads preserve at least `MIN_FREE_DISK_SPACE_MB` of free disk space. The image health check uses `/api/v1/ping`, and the service restarts automatically unless it is explicitly stopped.
+Logs are bind-mounted to `./logs`. With `STORAGE_BACKEND=local`, files are bind-mounted to `./storage`; with `STORAGE_BACKEND=s3`, that storage mount is unused and file data lives in the configured bucket. A dedicated cleanup service periodically removes files or objects older than `MAX_FILE_AGE_HOURS`. Local uploads preserve at least `MIN_FREE_DISK_SPACE_MB` of free disk space. The image health check uses `/api/v1/health/live`, and the service restarts automatically unless it is explicitly stopped.
 
 Stop the service:
 

@@ -26,6 +26,7 @@ API_KEY=replace-with-a-long-random-secret
 API_KEYS=[]
 STORAGE_BACKEND=local
 STORAGE_PATH=./storage
+STORAGE_FOLDER_QUOTAS_BYTES={}
 MAX_FILE_SIZE_MB=100
 MIN_FREE_DISK_SPACE_MB=1024
 MAX_FILE_AGE_HOURS=168
@@ -307,3 +308,8 @@ The test suite covers the complete upload/list/get/delete flow, failed overwrite
 ## Author
 
 Born2CodeLab / Vitaly Sem
+
+## Storage quotas
+
+Optional `STORAGE_FOLDER_QUOTAS_BYTES` maps logical parent folders to byte limits.
+See the [root README](../README.md#storage-quotas) for API examples and single-worker deployment constraints.

@@ -86,6 +86,7 @@ jobs:
 
   docker:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     needs: [test, s3-integration]
     steps:
       - name: Checkout
@@ -98,4 +99,31 @@ jobs:
           docker compose config --quiet
 
       - name: Build Docker image
-        run: docker build -f vsem_fms/Dockerfile -t vsem-fms:ci .
+        run: docker compose build vsem-fms
+
+      - name: Prepare monitoring smoke test
+        run: |
+          mkdir -m 700 monitoring/secrets
+          printf '%s' 'ci-test-api-key-0123456789' > monitoring/secrets/fms_metrics_api_key
+          python3 -c 'import secrets; print(secrets.token_urlsafe(32), end="")' > monitoring/secrets/grafana_admin_password
+          chmod 444 monitoring/secrets/*
+          docker compose -f docker-compose.yml -f docker-compose.monitoring.yml config --quiet
+
+      - name: Validate Prometheus configuration
+        run: |
+          docker compose -f docker-compose.yml -f docker-compose.monitoring.yml run --rm --no-deps --entrypoint /bin/promtool prometheus check config /etc/prometheus/prometheus.yml
+
+      - name: Smoke test monitoring stack
+        run: |
+          docker compose -f docker-compose.yml -f docker-compose.monitoring.yml up -d --no-build vsem-fms prometheus grafana
+          python3 monitoring/smoke.py
+
+      - name: Show monitoring service status on failure
+        if: failure()
+        run: docker compose -f docker-compose.yml -f docker-compose.monitoring.yml ps || true
+
+      - name: Stop monitoring stack
+        if: always()
+        run: |
+          docker compose -f docker-compose.yml -f docker-compose.monitoring.yml down -v || true
+          rm -rf monitoring/secrets

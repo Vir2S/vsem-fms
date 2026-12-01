@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- Add an optional Docker Compose monitoring stack with authenticated Prometheus scraping, provisioned Grafana HTTP dashboard, persistent volumes, loopback-only monitoring ports, file-based credentials, and a pull-request monitoring smoke test.
+- Add opt-in per-parent-folder storage quotas for Local and S3, an admin usage endpoint, overwrite-aware byte accounting, and single-worker serialized quota admission with HTTP `507` on exhaustion. Include real S3 quota integration coverage.
+
+- Add opt-in per-key sliding-window rate limiting for authenticated file requests, with individual overrides, HTTP `429`, `Retry-After`, and exempt health/metrics endpoints.
+- Add public liveness and bounded storage readiness probes for local and S3 storage, preserving the legacy ping endpoint. Docker health checks use liveness; concurrent readiness requests share one in-flight backend check.
+- Add opt-in, admin-authenticated Prometheus HTTP metrics with bounded route labels, request duration, in-flight requests, completion outcomes, and streamed request/response body byte counters.
+
 ## [1.1.1] - 2026-11-27
 
 ### Added

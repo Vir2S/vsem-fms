@@ -3,6 +3,8 @@ from bisect import bisect_right
 import mimetypes
 import os
 import shutil
+import stat
+import tempfile
 import time
 import uuid
 from datetime import datetime, timezone
@@ -19,8 +21,9 @@ from vsem_fms.app.exceptions.file_exceptions import (
     FolderNotFoundError,
     InsufficientStorageError,
     InvalidFileNameError,
+    StorageUnavailableError,
 )
-from vsem_fms.app.storage.base import StorageBackend, StorageDownload
+from vsem_fms.app.storage.base import FolderUsage, StorageBackend, StorageDownload
 
 
 class LocalStorageBackend(StorageBackend):
@@ -28,6 +31,26 @@ class LocalStorageBackend(StorageBackend):
 
     def __init__(self) -> None:
         self.base_dir = AsyncPath(settings.STORAGE_PATH)
+
+    async def check_ready(self) -> None:
+        """Check root access, available capacity and a disposable local write/read."""
+        def probe() -> None:
+            directory = str(self.base_dir)
+            os.makedirs(directory, exist_ok=True)
+            reserve = settings.MIN_FREE_DISK_SPACE_MB * 1024 * 1024
+            free = shutil.disk_usage(directory).free
+            if free <= reserve:
+                raise InsufficientStorageError(free_bytes=free, required_free_bytes=reserve + 1)
+            with os.scandir(directory) as entries:
+                next(entries, None)
+            with tempfile.TemporaryFile(dir=directory) as file:
+                file.write(b"fms")
+                file.flush()
+                file.seek(0)
+                if file.read() != b"fms":
+                    raise OSError("Storage probe read mismatch")
+
+        await to_thread.run_sync(probe)
 
     def _hash_value(self, value: Any) -> str:
         return hashlib.sha256(str(value).encode()).hexdigest()
@@ -141,6 +164,47 @@ class LocalStorageBackend(StorageBackend):
         finally:
             if await temp_path.exists():
                 await temp_path.unlink()
+
+    async def get_folder_usage(
+        self, folder: str, *, target: tuple[str, str] | None = None,
+    ) -> FolderUsage:
+        """Count regular files across hashed subfolders, including legacy names."""
+        root = self.base_dir / self._hash_value(folder)
+        candidates = set()
+        if target is not None:
+            candidates = {str(path) for path in self._file_candidates(folder, *target)}
+
+        def scan() -> FolderUsage:
+            used = replaced = 0
+            exists = False
+            try:
+                with os.scandir(root) as subfolders:
+                    for subfolder in subfolders:
+                        if not subfolder.is_dir(follow_symlinks=False):
+                            continue
+                        try:
+                            with os.scandir(subfolder.path) as files:
+                                for entry in files:
+                                    try:
+                                        info = entry.stat(follow_symlinks=False)
+                                    except FileNotFoundError:
+                                        continue  # Retention may delete an entry during the scan.
+                                    if not stat.S_ISREG(info.st_mode):
+                                        continue
+                                    used += info.st_size
+                                    if entry.path in candidates:
+                                        replaced += info.st_size
+                                        exists = True
+                        except FileNotFoundError:
+                            continue
+            except FileNotFoundError:
+                return FolderUsage(0)
+            return FolderUsage(used, replaced, exists)
+
+        try:
+            return await to_thread.run_sync(scan)
+        except OSError:
+            raise StorageUnavailableError() from None
 
     async def save_file(
         self,
