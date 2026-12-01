@@ -1,0 +1,62 @@
+# Optional monitoring overlay. Use together with docker-compose.yml.
+services:
+  vsem-fms:
+    environment:
+      METRICS_ENABLED: "true"
+
+  prometheus:
+    image: ${FMS_PROMETHEUS_IMAGE:-prom/prometheus:v3.13.5}
+    restart: unless-stopped
+    init: true
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=${FMS_PROMETHEUS_RETENTION:-15d}
+      - --storage.tsdb.retention.size=${FMS_PROMETHEUS_RETENTION_SIZE:-2GB}
+    ports:
+      - "127.0.0.1:${FMS_PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    configs:
+      - source: fms_prometheus_targets
+        target: /etc/prometheus/fms-targets.json
+    secrets:
+      - fms_metrics_api_key
+    depends_on:
+      vsem-fms:
+        condition: service_healthy
+
+  grafana:
+    image: ${FMS_GRAFANA_IMAGE:-grafana/grafana:13.3.2}
+    restart: unless-stopped
+    init: true
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana_admin_password
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    ports:
+      - "127.0.0.1:${FMS_GRAFANA_PORT:-3000}:3000"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    secrets:
+      - grafana_admin_password
+    depends_on:
+      - prometheus
+
+configs:
+  fms_prometheus_targets:
+    content: '[{"targets":["vsem-fms:${SERVER_PORT:-5000}"]}]'
+
+secrets:
+  fms_metrics_api_key:
+    file: ./monitoring/secrets/fms_metrics_api_key
+  grafana_admin_password:
+    file: ./monitoring/secrets/grafana_admin_password
+
+volumes:
+  prometheus_data:
+  grafana_data:

@@ -1,9 +1,9 @@
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from vsem_fms.app.core.api_keys import APIKeyConfig
+from vsem_fms.app.core.api_keys import APIKeyConfig, MAX_RATE_LIMIT_REQUESTS_PER_MINUTE
 
 
 class Settings(BaseSettings):
@@ -20,9 +20,13 @@ class Settings(BaseSettings):
     # use API_KEYS with hashed, scoped credentials instead.
     API_KEY: str | None = Field(default=None, min_length=16)
     API_KEYS: list[APIKeyConfig] = Field(default_factory=list)
+    RATE_LIMIT_REQUESTS_PER_MINUTE: int = Field(
+        default=0, ge=0, le=MAX_RATE_LIMIT_REQUESTS_PER_MINUTE,
+    )
 
     STORAGE_BACKEND: Literal["local", "s3"] = "local"
     STORAGE_PATH: str = "./storage"
+    STORAGE_FOLDER_QUOTAS_BYTES: dict[str, Annotated[int, Field(ge=0, strict=True)]] = Field(default_factory=dict)
     S3_ENDPOINT_URL: str | None = None
     S3_REGION: str | None = None
     S3_BUCKET: str | None = None
@@ -39,6 +43,8 @@ class Settings(BaseSettings):
     S3_MULTIPART_THRESHOLD_MB: int = Field(default=8, ge=5)
     S3_MULTIPART_CHUNK_SIZE_MB: int = Field(default=8, ge=5)
     S3_DOWNLOAD_CHUNK_SIZE_KB: int = Field(default=1024, ge=64, le=16384)
+    METRICS_ENABLED: bool = False
+    READINESS_TIMEOUT_SECONDS: float = Field(default=3.0, ge=0.1, le=30)
     LOG_LEVEL: str = "INFO"
     LOG_FORMAT: Literal["json", "text"] = "json"
     LOG_DIR: str = "./logs"
@@ -69,6 +75,14 @@ class Settings(BaseSettings):
         "name": "MIT License",
         "url": "https://opensource.org/licenses/MIT",
     }
+
+    @field_validator("STORAGE_FOLDER_QUOTAS_BYTES")
+    @classmethod
+    def validate_quota_folders(cls, value: dict[str, int]) -> dict[str, int]:
+        for folder in value:
+            if not folder.strip() or folder.strip() in {".", ".."} or any(c in folder for c in ("/", "\\", "\x00")):
+                raise ValueError("Storage quota keys must be logical parent folder names")
+        return value
 
     @field_validator("API_KEY", mode="before")
     @classmethod

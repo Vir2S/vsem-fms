@@ -96,3 +96,10 @@ class StorageTimeoutError(StorageBackendError):
 class StorageConflictError(StorageBackendError):
     def __init__(self):
         super().__init__("Concurrent storage operation conflict.")
+
+
+class StorageQuotaExceededError(FileOperationError):
+    """The logical parent folder cannot accommodate the proposed upload."""
+
+    def __init__(self):
+        super().__init__("Storage folder quota exceeded.")

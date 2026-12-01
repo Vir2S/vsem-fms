@@ -1,8 +1,9 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from loguru import logger
 
+from vsem_fms.app.config import settings
 from vsem_fms.app.core.api_keys import APIPrincipal, APIScope
 from vsem_fms.app.core.auth import authorize_folder_access, require_scope
 from vsem_fms.app.exceptions.file_exceptions import FileNotFound, FolderNotFoundError, InvalidFileNameError
@@ -25,6 +26,7 @@ router = APIRouter(prefix="/files", tags=["Files"])
     },
 )
 async def delete_file(
+    request: Request,
     principal: Annotated[APIPrincipal, Depends(require_scope(APIScope.FILES_DELETE))],
     file_service: Annotated[FileService, Depends(FileService)],
     folder: str,
@@ -33,7 +35,11 @@ async def delete_file(
 ) -> Response:
     authorize_folder_access(principal, APIScope.FILES_DELETE, folder=folder, subfolder=subfolder)
     try:
-        await file_service.delete_file(folder=folder, subfolder=subfolder, filename=filename)
+        if folder in settings.STORAGE_FOLDER_QUOTAS_BYTES:
+            async with request.app.state.storage_quotas.guard(folder):
+                await file_service.delete_file(folder=folder, subfolder=subfolder, filename=filename)
+        else:
+            await file_service.delete_file(folder=folder, subfolder=subfolder, filename=filename)
         return Response(status_code=status.HTTP_204_NO_CONTENT)
     except (FileNotFound, FolderNotFoundError) as exc:
         logger.warning("Failed to delete file '{}' from {}/{}", filename, folder, subfolder)

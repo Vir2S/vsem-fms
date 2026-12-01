@@ -40,6 +40,6 @@ COPY vsem_fms /app/vsem_fms
 EXPOSE 5000
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-    CMD curl -fsS "http://127.0.0.1:${SERVER_PORT:-5000}/api/v1/ping" || exit 1
+    CMD curl -fsS "http://127.0.0.1:${SERVER_PORT:-5000}/api/v1/health/live" || exit 1
 
 CMD ["/bin/bash", "/app/vsem_fms/commands/entrypoint.sh"]

@@ -31,8 +31,17 @@ async def storage_backend_context() -> AsyncIterator[StorageBackend]:
 @asynccontextmanager
 async def storage_lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Share one S3 backend per application lifespan, not across processes."""
+    async def drain_readiness() -> None:
+        readiness = getattr(app.state, "storage_readiness", None)
+        if readiness is not None:
+            with CancelScope(shield=True):
+                await readiness.drain()
+
     if settings.STORAGE_BACKEND != "s3":
-        yield
+        try:
+            yield
+        finally:
+            await drain_readiness()
         return
 
     async with storage_backend_context() as backend:
@@ -40,7 +49,10 @@ async def storage_lifespan(app: FastAPI) -> AsyncIterator[None]:
         try:
             yield
         finally:
-            del app.state.storage_backend
+            try:
+                await drain_readiness()
+            finally:
+                del app.state.storage_backend
 
 
 def get_storage_backend(request: Request = None) -> StorageBackend:

@@ -1,0 +1,16 @@
+global:
+  scrape_interval: 15s
+  scrape_timeout: 10s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: vsem-fms
+    metrics_path: /metrics
+    follow_redirects: false
+    http_headers:
+      X-API-Key:
+        files:
+          - /run/secrets/fms_metrics_api_key
+    file_sd_configs:
+      - files:
+          - /etc/prometheus/fms-targets.json

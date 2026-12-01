@@ -4,6 +4,8 @@ from typing import AsyncIterator
 
 from fastapi import UploadFile
 
+from vsem_fms.app.exceptions.file_exceptions import StorageBackendError
+
 
 @dataclass(frozen=True, slots=True)
 class StorageDownload:
@@ -16,11 +18,30 @@ class StorageDownload:
     stream: AsyncIterator[bytes] | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class FolderUsage:
+    """Stored bytes and bytes replaced by an optional target upload."""
+
+    used_bytes: int
+    replaced_bytes: int = 0
+    target_exists: bool = False
+
+
 class StorageBackend(ABC):
     """Storage contract consumed by the application service layer."""
 
     async def aclose(self) -> None:
         """Release resources owned by the backend, if any."""
+
+    async def check_ready(self) -> None:
+        """Raise if the backend cannot serve requests. Opt in for custom backends."""
+        raise NotImplementedError("Storage readiness is not implemented")
+
+    async def get_folder_usage(
+        self, folder: str, *, target: tuple[str, str] | None = None,
+    ) -> FolderUsage:
+        """Measure a logical parent folder without downloading file contents."""
+        raise StorageBackendError("Storage quota accounting is not supported by this backend.")
 
     @abstractmethod
     async def save_file(

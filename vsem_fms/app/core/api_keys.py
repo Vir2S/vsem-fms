@@ -8,6 +8,9 @@ import re
 from pydantic import BaseModel, Field, field_validator
 
 
+MAX_RATE_LIMIT_REQUESTS_PER_MINUTE = 100_000
+
+
 _API_KEY_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
@@ -30,6 +33,9 @@ class APIKeyConfig(BaseModel):
     enabled: bool = True
     scopes: set[APIScope] = Field(min_length=1)
     folder_prefix: str | None = Field(default=None, max_length=512)
+    rate_limit_requests_per_minute: int | None = Field(
+        default=None, ge=0, le=MAX_RATE_LIMIT_REQUESTS_PER_MINUTE,
+    )
 
     @field_validator("id")
     @classmethod
@@ -89,6 +95,7 @@ class APIPrincipal:
     scopes: frozenset[APIScope]
     folder_prefix: str | None = None
     legacy: bool = False
+    rate_limit_requests_per_minute: int | None = None
 
     def has_scope(self, scope: APIScope) -> bool:
         return APIScope.ADMIN in self.scopes or scope in self.scopes

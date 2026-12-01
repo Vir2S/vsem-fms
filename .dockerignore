@@ -18,3 +18,4 @@ dist/
 build/
 *.zip
 .DS_Store
+monitoring/secrets/

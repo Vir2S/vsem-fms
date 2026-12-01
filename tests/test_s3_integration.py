@@ -225,3 +225,29 @@ def test_oversized_overwrite_preserves_object(minio_client, monkeypatch):
     assert result.status_code == 400, result.text
     assert http.get(f"{FILES_URL}/{name}").content == b"original"
     assert not sdk.list_multipart_uploads(Bucket=bucket).get("Uploads")
+
+
+def test_real_s3_readiness_recovers_after_bucket_recreation(minio_client):
+    http, sdk, bucket = minio_client
+    assert http.get("/api/v1/health/live").status_code == 200
+    assert http.get("/api/v1/health/ready").json() == {"status": "ready"}
+    sdk.delete_bucket(Bucket=bucket)
+    try:
+        assert http.get("/api/v1/health/live").status_code == 200
+        result = http.get("/api/v1/health/ready")
+        assert result.status_code == 503
+        assert result.json() == {"status": "not_ready"}
+    finally:
+        sdk.create_bucket(Bucket=bucket)
+    assert http.get("/api/v1/health/ready").json() == {"status": "ready"}
+
+
+def test_real_s3_folder_quota(minio_client, monkeypatch):
+    http, sdk, bucket = minio_client
+    monkeypatch.setattr(settings, "STORAGE_FOLDER_QUOTAS_BYTES", {FOLDER: 6 * MIB})
+    assert upload(http, "large.bin", b"x" * (6 * MIB)).status_code == 201
+    assert upload(http, "extra.bin", b"x").status_code == 507
+    assert upload(http, "large.bin", b"small").status_code == 201
+    assert http.get(f"/api/v1/quotas/{FOLDER}").json()["used_bytes"] == 5
+    assert http.delete(f"{FILES_URL}/large.bin").status_code == 204
+    assert http.get(f"/api/v1/quotas/{FOLDER}").json()["used_bytes"] == 0

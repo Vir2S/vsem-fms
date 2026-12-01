@@ -46,6 +46,7 @@ def _authenticate(api_key: str) -> APIPrincipal:
             name=configured_key.name,
             scopes=frozenset(configured_key.scopes),
             folder_prefix=configured_key.folder_prefix,
+            rate_limit_requests_per_minute=configured_key.rate_limit_requests_per_minute,
         )
 
     raise _unauthorized()
@@ -102,12 +103,28 @@ def _forbidden(
     )
 
 
-def require_scope(required_scope: APIScope) -> Callable[..., Awaitable[APIPrincipal]]:
-    """Build a FastAPI dependency that rejects missing operation scopes early."""
+def require_scope(
+    required_scope: APIScope, *, rate_limited: bool = True,
+) -> Callable[..., Awaitable[APIPrincipal]]:
+    """Apply the authenticated request budget before checking operation scopes."""
 
     async def dependency(
+        request: Request,
         principal: Annotated[APIPrincipal, Depends(get_api_principal)],
     ) -> APIPrincipal:
+        if rate_limited:
+            limit = principal.rate_limit_requests_per_minute
+            if limit is None:
+                limit = settings.RATE_LIMIT_REQUESTS_PER_MINUTE
+            retry_after = request.app.state.rate_limiter.check(
+                (principal.legacy, principal.id), limit,
+            )
+            if retry_after is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="API key rate limit exceeded",
+                    headers={"Retry-After": str(retry_after), "Cache-Control": "no-store"},
+                )
         if not principal.has_scope(required_scope):
             raise _forbidden(principal, required_scope=required_scope)
         return principal
