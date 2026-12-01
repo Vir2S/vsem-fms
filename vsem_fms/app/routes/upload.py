@@ -51,16 +51,14 @@ async def upload_file(
     )
     try:
         limit = settings.STORAGE_FOLDER_QUOTAS_BYTES.get(upload_request.folder)
-        if limit is None:
-            saved_path = await file_service.upload_file(file=file, upload_data=upload_request)
-        else:
-            quotas = request.app.state.storage_quotas
-            async with quotas.guard(upload_request.folder):
+        quotas = request.app.state.storage_quotas
+        async with quotas.guard(upload_request.folder):
+            if limit is not None:
                 await quotas.check_upload(
                     file_service.storage_backend, file, upload_request.folder, upload_request.subfolder,
                     overwrite=upload_request.overwrite, limit=limit,
                 )
-                saved_path = await file_service.upload_file(file=file, upload_data=upload_request)
+            saved_path = await file_service.upload_file(file=file, upload_data=upload_request)
         return UploadResponse(message="File uploaded successfully.", path=saved_path)
     except (FileSizeError, InvalidFileNameError) as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=exc.detail) from exc

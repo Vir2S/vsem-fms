@@ -79,8 +79,8 @@ def _is_path_allowed(principal: APIPrincipal, folder: str, subfolder: str) -> bo
 
     parts = prefix.split("/")
     if len(parts) == 1:
-        return secrets.compare_digest(folder, parts[0])
-    return secrets.compare_digest(folder, parts[0]) and secrets.compare_digest(subfolder, parts[1])
+        return folder == parts[0]
+    return folder == parts[0] and subfolder == parts[1]
 
 
 def _forbidden(
@@ -105,6 +105,7 @@ def _forbidden(
 
 def require_scope(
     required_scope: APIScope, *, rate_limited: bool = True,
+    additional_scopes: tuple[APIScope, ...] = (),
 ) -> Callable[..., Awaitable[APIPrincipal]]:
     """Apply the authenticated request budget before checking operation scopes."""
 
@@ -125,8 +126,9 @@ def require_scope(
                     detail="API key rate limit exceeded",
                     headers={"Retry-After": str(retry_after), "Cache-Control": "no-store"},
                 )
-        if not principal.has_scope(required_scope):
-            raise _forbidden(principal, required_scope=required_scope)
+        for scope in (required_scope, *additional_scopes):
+            if not principal.has_scope(scope):
+                raise _forbidden(principal, required_scope=scope)
         return principal
 
     return dependency

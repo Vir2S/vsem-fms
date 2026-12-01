@@ -251,3 +251,192 @@ def test_real_s3_folder_quota(minio_client, monkeypatch):
     assert http.get(f"/api/v1/quotas/{FOLDER}").json()["used_bytes"] == 5
     assert http.delete(f"{FILES_URL}/large.bin").status_code == 204
     assert http.get(f"/api/v1/quotas/{FOLDER}").json()["used_bytes"] == 0
+
+
+def test_real_s3_multipart_copy(minio_client, monkeypatch):
+    http, sdk, bucket = minio_client
+    content = b"x" * (5 * MIB + 1)
+    assert upload(http, "source.bin", content).status_code == 201
+    body = {
+        "source": {"folder": FOLDER, "subfolder": SUBFOLDER, "filename": "source.bin"},
+        "destination": {"folder": FOLDER, "subfolder": SUBFOLDER, "filename": "copy.bin"},
+    }
+    monkeypatch.setattr(settings, "STORAGE_FOLDER_QUOTAS_BYTES", {FOLDER: 2 * len(content)})
+    response = http.post("/api/v1/files/copy", json=body)
+    assert response.status_code == 201, response.text
+    assert_metadata(http, "copy.bin", content)
+    assert http.get(f"{FILES_URL}/source.bin").content == content
+    assert http.get(f"{FILES_URL}/copy.bin").content == content
+    assert http.post("/api/v1/files/copy", json=body).status_code == 409
+    body["destination"]["filename"] = "extra.bin"
+    assert http.post("/api/v1/files/copy", json=body).status_code == 507
+    assert not sdk.list_multipart_uploads(Bucket=bucket).get("Uploads")
+
+
+def test_real_s3_multipart_move(minio_client):
+    http, sdk, bucket = minio_client
+    content = b"m" * (5 * MIB + 1)
+    assert upload(http, "source.bin", content).status_code == 201
+    body = {
+        "source": {"folder": FOLDER, "subfolder": SUBFOLDER, "filename": "source.bin"},
+        "destination": {"folder": FOLDER, "subfolder": SUBFOLDER, "filename": "moved.bin"},
+    }
+    result = http.post("/api/v1/files/move", json=body)
+    assert result.status_code == 201, result.text
+    assert http.get(f"{FILES_URL}/source.bin").status_code == 404
+    assert http.get(f"{FILES_URL}/moved.bin").content == content
+    assert_metadata(http, "moved.bin", content)
+
+
+def test_real_s3_move_rejects_stale_etag(minio_client, monkeypatch):
+    http, sdk, bucket = minio_client
+    assert upload(http, "source.bin", b"original").status_code == 201
+    backend = app.state.storage_backend
+    delete = backend.client.delete_object
+
+    def replace_before_delete(**kwargs):
+        assert kwargs.get("IfMatch")
+        sdk.put_object(Bucket=bucket, Key=object_key("source.bin"), Body=b"replacement")
+        return delete(**kwargs)
+
+    monkeypatch.setattr(backend.client, "delete_object", replace_before_delete)
+    result = http.post("/api/v1/files/move", json={
+        "source": {"folder": FOLDER, "subfolder": SUBFOLDER, "filename": "source.bin"},
+        "destination": {"folder": FOLDER, "subfolder": SUBFOLDER, "filename": "moved.bin"},
+    })
+    assert result.status_code == 409, result.text
+    assert http.get(f"{FILES_URL}/source.bin").content == b"replacement"
+    assert http.get(f"{FILES_URL}/moved.bin").content == b"original"
+
+
+def test_real_s3_rename_roundtrip(minio_client):
+    http, sdk, bucket = minio_client
+    content = b"rename" * MIB
+    assert upload(http, "source.bin", content).status_code == 201
+    body = {
+        "source": {"folder": FOLDER, "subfolder": SUBFOLDER, "filename": "source.bin"},
+        "new_filename": "renamed.bin",
+    }
+    result = http.post("/api/v1/files/rename", json=body)
+    assert result.status_code == 201, result.text
+    assert result.json()["path"] == f"{FOLDER}/{SUBFOLDER}/renamed.bin"
+    assert http.get(f"{FILES_URL}/source.bin").status_code == 404
+    assert http.get(f"{FILES_URL}/renamed.bin").content == content
+    assert_metadata(http, "renamed.bin", content)
+
+
+def test_real_s3_bulk_operations(minio_client):
+    http, sdk, bucket = minio_client
+    content = b"bulk" * (2 * MIB)
+    assert upload(http, "source.bin", content).status_code == 201
+
+    def location(name):
+        return {"folder": FOLDER, "subfolder": SUBFOLDER, "filename": name}
+
+    source, copied, moved, missing = [location(name) for name in (
+        "source.bin", "copied.bin", "moved.bin", "missing.bin",
+    )]
+    result = http.post("/api/v1/files/bulk-copy", json={"items": [
+        {"source": source, "destination": copied},
+        {"source": source, "destination": copied},
+    ]})
+    assert result.status_code == 200, result.text
+    assert [item["status_code"] for item in result.json()["results"]] == [201, 409]
+    assert_metadata(http, "copied.bin", content)
+    result = http.post("/api/v1/files/bulk-move", json={"items": [
+        {"source": copied, "destination": moved},
+        {"source": missing, "destination": copied},
+    ]})
+    assert result.status_code == 200, result.text
+    assert [item["status_code"] for item in result.json()["results"]] == [201, 404]
+    assert http.get(f"{FILES_URL}/copied.bin").status_code == 404
+    assert_metadata(http, "moved.bin", content)
+    result = http.post("/api/v1/files/bulk-delete", json={"items": [source, moved, missing]})
+    assert result.status_code == 200, result.text
+    assert [item["status_code"] for item in result.json()["results"]] == [204, 204, 404]
+    assert http.get(f"{FILES_URL}/source.bin").status_code == 404
+    assert http.get(f"{FILES_URL}/moved.bin").status_code == 404
+    assert not sdk.list_multipart_uploads(Bucket=bucket).get("Uploads")
+
+
+def test_real_s3_folder_management(minio_client):
+    http, sdk, bucket = minio_client
+    assert upload(http, "source.bin", b"1234").status_code == 201
+    assert upload(http, "second.bin", b"12", folder="other").status_code == 201
+    assert http.post("/api/v1/files", data={"folder": FOLDER, "subfolder": "sibling"},
+                     files={"file": ("extra.bin", b"extra", "application/octet-stream")}).status_code == 201
+    root = "/api/v1/folders"
+    result = http.get(f"{root}/{FOLDER}")
+    assert result.status_code == 200, result.text
+    assert result.json()["file_count"] == 2
+    assert result.json()["used_bytes"] == 9
+    assert len(result.json()["subfolders"]) == 2
+    assert len(http.get(root).json()["folders"]) == 2
+    assert http.delete(f"{root}/{FOLDER}").status_code == 422
+    result = http.delete(f"{root}/{FOLDER}/{SUBFOLDER}?confirm=true")
+    assert result.status_code == 200, result.text
+    assert result.json() == {"deleted_count": 1}
+    assert http.get(f"{FILES_URL}/source.bin").status_code == 404
+    result = http.delete(f"{root}/{FOLDER}?confirm=true")
+    assert result.status_code == 200, result.text
+    assert result.json() == {"deleted_count": 1}
+    assert http.get(f"{root}/{FOLDER}").status_code == 404
+    assert http.get(f"{root}/other").json()["file_count"] == 1
+
+
+def test_real_s3_folder_delete_rejects_stale_etag(minio_client, monkeypatch):
+    http, sdk, bucket = minio_client
+    assert upload(http, "source.bin", b"original").status_code == 201
+    backend = app.state.storage_backend
+    delete = backend.client.delete_object
+
+    def replace_before_delete(**kwargs):
+        assert kwargs.get("IfMatch") and kwargs["IfMatch"] != "*"
+        sdk.put_object(Bucket=bucket, Key=object_key("source.bin"), Body=b"replacement")
+        return delete(**kwargs)
+
+    monkeypatch.setattr(backend.client, "delete_object", replace_before_delete)
+    result = http.delete(f"/api/v1/folders/{FOLDER}?confirm=true")
+    assert result.status_code == 409, result.text
+    assert result.json()["detail"]["deleted_count"] == 0
+    assert http.get(f"{FILES_URL}/source.bin").content == b"replacement"
+
+
+@pytest.mark.parametrize("size", [17, 6 * MIB], ids=["put", "multipart"])
+def test_real_s3_custom_metadata(minio_client, size):
+    http, sdk, bucket = minio_client
+    data = b"x" * size
+    name = "attributes.bin"
+    assert upload(http, name, data).status_code == 201
+    key = object_key(name)
+    sdk.put_object_tagging(Bucket=bucket, Key=key, Tagging={"TagSet": [{"Key": "external", "Value": "keep"}]})
+    url = f"{FILES_URL}/{name}/metadata"
+    value = {"owner": "Клієнт", "type": "invoice"}
+    result = http.put(url, json={"custom_metadata": value})
+    assert result.status_code == 200, result.text
+    assert http.get(url).json()["custom_metadata"] == value
+    assert_metadata(http, name, data)
+    assert sdk.get_object_tagging(Bucket=bucket, Key=key)["TagSet"] == [{"Key": "external", "Value": "keep"}]
+    assert http.get(f"{FILES_URL}/{name}").content == data
+    result = http.put(url, json={"custom_metadata": {}})
+    assert result.status_code == 200, result.text
+    assert http.get(url).json()["custom_metadata"] == {}
+    assert not sdk.list_multipart_uploads(Bucket=bucket).get("Uploads")
+
+
+def test_real_s3_conditional_requests(minio_client):
+    http, sdk, bucket = minio_client
+    name = "conditional.bin"
+    url = f"{FILES_URL}/{name}"
+    assert upload(http, name, b"original").status_code == 201
+    initial = http.get(url)
+    assert initial.content == b"original"
+    tag = initial.headers["etag"]
+    assert http.head(url).headers["etag"] == tag
+    assert http.get(url, headers={"If-None-Match": tag}).status_code == 304
+    assert upload(http, name, b"replacement").status_code == 201
+    assert http.delete(url, headers={"If-Match": tag}).status_code == 412
+    current = http.get(url)
+    assert current.content == b"replacement"
+    assert http.delete(url, headers={"If-Match": current.headers["etag"]}).status_code == 204
+    assert http.get(url).status_code == 404

@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class FileMetadata(BaseModel):
@@ -9,6 +9,7 @@ class FileMetadata(BaseModel):
     content_type: str
     modified_at: str
     sha256: str
+    custom_metadata: dict[str, str] = Field(default_factory=dict)
 
 
 class FileMetadataList(BaseModel):

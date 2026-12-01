@@ -103,3 +103,28 @@ class StorageQuotaExceededError(FileOperationError):
 
     def __init__(self):
         super().__init__("Storage folder quota exceeded.")
+
+
+class CopyStagingSpaceError(FileOperationError):
+    """The temporary filesystem cannot accommodate a staged copy."""
+
+    def __init__(self):
+        super().__init__("Insufficient temporary disk space for file copy.")
+
+
+class MoveIncompleteError(FileOperationError):
+    """The destination was committed but source deletion did not complete cleanly."""
+
+    def __init__(self, path: str, status_code: int):
+        self.path = path
+        self.status_code = status_code
+        super().__init__("Destination saved; source deletion failed or is unconfirmed. Verify both locations before retrying.")
+
+
+def storage_error_status(exc: StorageBackendError) -> int:
+    """Map sanitized backend errors consistently for single and bulk requests."""
+    return {
+        StorageConflictError: 409,
+        StorageTimeoutError: 504,
+        StorageUnavailableError: 503,
+    }.get(type(exc), 502)

@@ -32,7 +32,9 @@ class FakeS3Client:
         pairs = [item.split("=", 1) for item in value.split("&") if "=" in item]
         return {key: val for key, val in pairs}
 
-    def put_object(self, *, Bucket, Key, Body, ContentType, Tagging=None, IfNoneMatch=None, Metadata=None):
+    def put_object(self, *, Bucket, Key, Body, ContentType, Tagging=None, IfNoneMatch=None, Metadata=None, IfMatch=None):
+        if IfMatch is not None and (Key not in self.objects or self.head_object(Bucket=Bucket, Key=Key)["ETag"] != IfMatch):
+            raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
         if IfNoneMatch == "*" and Key in self.objects:
             raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
         self.objects[Key] = {
@@ -49,6 +51,7 @@ class FakeS3Client:
             raise _not_found("HeadObject")
         item = self.objects[Key]
         return {
+            "ETag": '"' + hashlib.md5(item["body"], usedforsecurity=False).hexdigest() + '"',
             "ContentLength": len(item["body"]),
             "ContentType": item["content_type"],
             "LastModified": item["last_modified"],
@@ -61,13 +64,17 @@ class FakeS3Client:
         item = self.objects[Key]
         return {
             "Body": io.BytesIO(item["body"]),
+            "ETag": '"' + hashlib.md5(item["body"], usedforsecurity=False).hexdigest() + '"',
             "ContentLength": len(item["body"]),
             "ContentType": item["content_type"],
             "LastModified": item["last_modified"],
             "Metadata": dict(item.get("metadata", {})),
         }
 
-    def delete_object(self, *, Bucket, Key):
+    def delete_object(self, *, Bucket, Key, IfMatch=None):
+        if IfMatch is not None and Key in self.objects:
+            if self.head_object(Bucket=Bucket, Key=Key)["ETag"] != IfMatch:
+                raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "DeleteObject")
         self.objects.pop(Key, None)
         return {}
 
@@ -90,13 +97,14 @@ class FakeS3Client:
             ]
         }
 
-    def create_multipart_upload(self, *, Bucket, Key, ContentType, Metadata=None):
+    def create_multipart_upload(self, *, Bucket, Key, ContentType, Metadata=None, Tagging=None):
         upload_id = f"upload-{self._next_upload}"
         self._next_upload += 1
         self.multipart[upload_id] = {
             "key": Key,
             "content_type": ContentType,
             "metadata": dict(Metadata or {}),
+            "tags": self._tags_from_query(Tagging),
             "parts": {},
         }
         return {"UploadId": upload_id}
@@ -106,7 +114,9 @@ class FakeS3Client:
         upload["parts"][PartNumber] = bytes(Body)
         return {"ETag": f'"part-{PartNumber}"'}
 
-    def complete_multipart_upload(self, *, Bucket, Key, UploadId, MultipartUpload, IfNoneMatch=None):
+    def complete_multipart_upload(self, *, Bucket, Key, UploadId, MultipartUpload, IfNoneMatch=None, IfMatch=None):
+        if IfMatch is not None and (Key not in self.objects or self.head_object(Bucket=Bucket, Key=Key)["ETag"] != IfMatch):
+            raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "CompleteMultipartUpload")
         if IfNoneMatch == "*" and Key in self.objects:
             raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "CompleteMultipartUpload")
         upload = self.multipart.pop(UploadId)
@@ -116,7 +126,7 @@ class FakeS3Client:
             "content_type": upload["content_type"],
             "metadata": upload["metadata"],
             "last_modified": datetime.now(timezone.utc),
-            "tags": {},
+            "tags": upload["tags"],
         }
         return {"ETag": '"multipart-etag"'}
 
@@ -144,6 +154,7 @@ class FakeS3Client:
                 {
                     "Key": key,
                     "Size": len(self.objects[key]["body"]),
+                    "ETag": self.head_object(Bucket=kwargs["Bucket"], Key=key)["ETag"],
                     "LastModified": self.objects[key]["last_modified"],
                 }
                 for key in page
@@ -611,6 +622,7 @@ async def test_s3_legacy_metadata_uses_single_get_snapshot_on_overwrite(s3_backe
     metadata = await backend.get_file_metadata("tenant", "project", "old.bin")
     assert metadata == {
         "filename": "old.bin",
+        "custom_metadata": {},
         "size": len(newer),
         "content_type": "application/pdf",
         "modified_at": "2026-01-02T03:04:05Z",
@@ -713,6 +725,13 @@ def test_s3_api_errors_are_sanitized(client, s3_backend, monkeypatch, operation,
     def fail(**kwargs):
         raise _provider_failure(code, upstream_status)
 
+    if operation == "get_object":
+        # GET now resolves validators with HEAD before opening the object body.
+        # Seed the object so this case actually reaches the injected GET error.
+        filename = path.rsplit("/", 1)[-1]
+        sdk.put_object(Bucket=backend.bucket, Key=backend._object_key("tenant", "project", filename),
+                       Body=b"data", ContentType="application/octet-stream",
+                       Metadata={"sha256": hashlib.sha256(b"data").hexdigest()})
     monkeypatch.setattr(sdk, operation, fail)
     monkeypatch.setitem(app.dependency_overrides, get_storage_backend, lambda: backend)
     kwargs = {"data": {"folder": "tenant", "subfolder": "project"},

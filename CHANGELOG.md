@@ -1,6 +1,32 @@
 # Changelog
 
-## [Unreleased]
+## [1.3.0] - 2026-12-01
+
+### Added
+
+- Add HTTP conditional GET, HEAD and single-file DELETE with SHA-256 content validators, date preconditions, weak/strong ETag comparisons, `304` and `412` responses, separate metadata JSON validators, and guarded Local/S3 snapshot checks. Keep real S3 integration coverage manual.
+
+- Add bounded custom file metadata replacement and retrieval for Local and S3 storage, preserving attributes through copy, move, rename and bulk operations. Store attributes on the file/object itself, use conditional S3 rewrites and retain existing user metadata and tags. Document xattr, S3 permissions and retention requirements.
+
+- Add scoped folder discovery and statistics using existing hashed storage IDs, plus confirmed, bounded parent/subfolder deletion with local identity checks, S3 conditional deletes, explicit partial-failure results, and MinIO integration coverage. No storage migration required.
+
+- Add bounded bulk delete, copy, and move APIs with ordered per-item results, independent-folder concurrency, scoped authorization, shared quota and overwrite checks, and explicit partial-move outcomes. Include real S3 integration coverage.
+
+- Add `POST /api/v1/files/rename` for same-folder filename changes using the guarded move pipeline, including scoped authorization, quota checks, conditional source deletion, and safe no-overwrite default.
+
+- Add `POST /api/v1/files/move` with read/write/delete authorization, quota-aware copy-before-delete, conditional S3 source deletion, local source identity validation, and explicit partial-success errors.
+- Add `POST /api/v1/files/copy` for Local and S3 storage, with separate source/destination authorization, safe no-overwrite default, bounded disk staging, destination quota admission, and multipart integration coverage.
+
+### Changed
+
+- Version bumped to `1.3.0`.
+- Remove automatic MinIO integration runs from pull-request CI; keep the real S3 suite available for manual opt-in testing. Docker and monitoring checks remain required by the workflow.
+- Serialize API mutations in each logical parent folder, including unquotated folders, and acquire cross-folder move locks in a stable order.
+
+### Fixed
+
+- Use the root runtime requirements for Docker builds, synchronize the legacy requirements file including `prometheus-client`, and verify API container startup before monitoring smoke tests. Print container logs on CI failures.
+- Compare non-secret logical folder names directly so Unicode folder restrictions do not raise a type error during authorization.
 
 ## [1.2.0] - 2026-11-29
 
