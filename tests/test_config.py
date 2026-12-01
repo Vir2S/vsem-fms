@@ -123,3 +123,32 @@ def test_s3_can_use_default_aws_credential_chain(monkeypatch):
     assert configured.STORAGE_BACKEND == "s3"
     assert configured.S3_BUCKET == "bucket"
     assert configured.S3_ACCESS_KEY is None
+
+
+def test_s3_pool_size_configuration(monkeypatch):
+    import pytest
+    from pydantic import ValidationError
+
+    monkeypatch.delenv("S3_MAX_POOL_CONNECTIONS", raising=False)
+    assert Settings(_env_file=None).S3_MAX_POOL_CONNECTIONS == 32
+    monkeypatch.setenv("S3_MAX_POOL_CONNECTIONS", "64")
+    assert Settings(_env_file=None).S3_MAX_POOL_CONNECTIONS == 64
+    monkeypatch.setenv("S3_MAX_POOL_CONNECTIONS", "0")
+    with pytest.raises(ValidationError, match="S3_MAX_POOL_CONNECTIONS"):
+        Settings(_env_file=None)
+
+
+def test_s3_timeout_and_retry_configuration(monkeypatch):
+    import pytest
+    from pydantic import ValidationError
+
+    config = Settings(_env_file=None)
+    assert (config.S3_CONNECT_TIMEOUT_SECONDS, config.S3_READ_TIMEOUT_SECONDS, config.S3_MAX_ATTEMPTS) == (5, 60, 3)
+    for key in ("S3_CONNECT_TIMEOUT_SECONDS", "S3_READ_TIMEOUT_SECONDS", "S3_MAX_ATTEMPTS"):
+        with monkeypatch.context() as env:
+            env.setenv(key, "0")
+            with pytest.raises(ValidationError, match=key):
+                Settings(_env_file=None)
+    monkeypatch.setenv("S3_MAX_ATTEMPTS", "11")
+    with pytest.raises(ValidationError, match="S3_MAX_ATTEMPTS"):
+        Settings(_env_file=None)

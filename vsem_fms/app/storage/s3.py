@@ -6,20 +6,58 @@ from functools import partial
 from typing import Any
 
 import boto3
-from anyio import to_thread
+from anyio import CancelScope, to_thread
 from botocore.config import Config
-from botocore.exceptions import ClientError
+from botocore.exceptions import (
+    BotoCoreError, ClientError, ConnectTimeoutError, ReadTimeoutError,
+    ConnectionError as SDKConnectionError, HTTPClientError, IncompleteReadError,
+    SSLError,
+)
 from fastapi import UploadFile
 from loguru import logger
 
 from vsem_fms.app.config import settings
-from vsem_fms.app.exceptions.file_exceptions import FileSizeError, FolderNotFoundError
+from vsem_fms.app.exceptions.file_exceptions import (
+    FileSizeError, FolderNotFoundError, StorageBackendError, StorageConflictError,
+    StorageTimeoutError, StorageUnavailableError,
+)
 from vsem_fms.app.storage.base import StorageBackend, StorageDownload
 
 
-_SHA256_TAG = "sha256"
+_SHA256_METADATA_KEY = "sha256"
 _NOT_FOUND_CODES = {"404", "NoSuchKey", "NotFound"}
 _PRECONDITION_FAILED_CODES = {"412", "PreconditionFailed"}
+_TIMEOUT_CODES = {"RequestTimeout", "RequestTimeoutException", "408", "504"}
+_TRANSIENT_CODES = {
+    "SlowDown", "Throttling", "ThrottlingException", "TooManyRequestsException",
+    "RequestLimitExceeded", "ServiceUnavailable", "InternalError", "InternalFailure",
+    "OperationAborted", "429", "500", "502", "503",
+}
+
+
+def _translate_sdk_error(exc: Exception, operation: str) -> StorageBackendError:
+    """Classify upstream failures without logging provider messages or URLs."""
+    if isinstance(exc, ClientError):
+        code = str(exc.response.get("Error", {}).get("Code", ""))
+        status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+        if code in _TIMEOUT_CODES or status in (408, 504):
+            error = StorageTimeoutError()
+        elif code in _TRANSIENT_CODES or status in (429, 500, 502, 503):
+            error = StorageUnavailableError()
+        else:
+            error = StorageBackendError()
+    elif isinstance(exc, (ConnectTimeoutError, ReadTimeoutError, TimeoutError)):
+        error = StorageTimeoutError()
+    elif isinstance(exc, SSLError):
+        error = StorageBackendError()
+    elif isinstance(exc, (SDKConnectionError, HTTPClientError, IncompleteReadError, OSError)):
+        error = StorageUnavailableError()
+    else:
+        error = StorageBackendError()
+    logger.bind(storage_operation=operation, storage_error=type(error).__name__).warning(
+        "S3 storage operation failed"
+    )
+    return error
 
 
 class S3StorageBackend(StorageBackend):
@@ -31,13 +69,26 @@ class S3StorageBackend(StorageBackend):
         self.multipart_threshold = settings.S3_MULTIPART_THRESHOLD_MB * 1024 * 1024
         self.multipart_chunk_size = settings.S3_MULTIPART_CHUNK_SIZE_MB * 1024 * 1024
         self.download_chunk_size = settings.S3_DOWNLOAD_CHUNK_SIZE_KB * 1024
-        self.client = client or self._build_client()
+        self._owns_client = client is None
+        self.client = self._build_client() if client is None else client
+
+    async def aclose(self) -> None:
+        """Close the owned SDK connection pool without blocking the event loop."""
+        if self._owns_client:
+            await to_thread.run_sync(self.client.close)
+            self._owns_client = False
 
     @staticmethod
     def _build_client() -> Any:
         client_kwargs: dict[str, Any] = {
             "service_name": "s3",
-            "config": Config(s3={"addressing_style": settings.S3_ADDRESSING_STYLE}),
+            "config": Config(
+                s3={"addressing_style": settings.S3_ADDRESSING_STYLE},
+                max_pool_connections=settings.S3_MAX_POOL_CONNECTIONS,
+                connect_timeout=settings.S3_CONNECT_TIMEOUT_SECONDS,
+                read_timeout=settings.S3_READ_TIMEOUT_SECONDS,
+                retries={"mode": "standard", "total_max_attempts": settings.S3_MAX_ATTEMPTS},
+            ),
             "verify": settings.S3_VERIFY_SSL,
         }
         if settings.S3_ENDPOINT_URL:
@@ -49,11 +100,27 @@ class S3StorageBackend(StorageBackend):
             client_kwargs["aws_secret_access_key"] = settings.S3_SECRET_KEY
         if settings.S3_SESSION_TOKEN:
             client_kwargs["aws_session_token"] = settings.S3_SESSION_TOKEN
-        return boto3.client(**client_kwargs)
+        try:
+            return boto3.client(**client_kwargs)
+        except (BotoCoreError, ClientError, OSError) as exc:
+            raise _translate_sdk_error(exc, "create_client") from None
 
     async def _call(self, method_name: str, **kwargs: Any) -> Any:
         method = getattr(self.client, method_name)
-        return await to_thread.run_sync(partial(method, **kwargs))
+        try:
+            return await to_thread.run_sync(partial(method, **kwargs))
+        except ClientError as exc:
+            code = self._error_code(exc)
+            if method_name in {"head_object", "get_object"} and code in _NOT_FOUND_CODES:
+                raise FileNotFoundError("Object not found") from None
+            if kwargs.get("IfNoneMatch") == "*":
+                if code in _PRECONDITION_FAILED_CODES:
+                    raise FileExistsError("Object already exists") from None
+                if code in {"409", "ConditionalRequestConflict"}:
+                    raise StorageConflictError() from None
+            raise _translate_sdk_error(exc, method_name) from None
+        except (BotoCoreError, OSError) as exc:
+            raise _translate_sdk_error(exc, method_name) from None
 
     @staticmethod
     def _validate_filename(filename: str | None) -> str:
@@ -82,64 +149,46 @@ class S3StorageBackend(StorageBackend):
     def _error_code(exc: ClientError) -> str:
         return str(exc.response.get("Error", {}).get("Code", ""))
 
-    @classmethod
-    def _is_not_found(cls, exc: ClientError) -> bool:
-        return cls._error_code(exc) in _NOT_FOUND_CODES
-
-    @classmethod
-    def _is_precondition_failed(cls, exc: ClientError) -> bool:
-        return cls._error_code(exc) in _PRECONDITION_FAILED_CODES
-
     async def _object_exists(self, key: str) -> bool:
         try:
             await self._call("head_object", Bucket=self.bucket, Key=key)
             return True
-        except ClientError as exc:
-            if self._is_not_found(exc):
-                return False
-            raise
+        except FileNotFoundError:
+            return False
 
     async def _get_object(self, key: str) -> dict[str, Any]:
-        try:
-            return await self._call("get_object", Bucket=self.bucket, Key=key)
-        except ClientError as exc:
-            if self._is_not_found(exc):
-                raise FileNotFoundError(key) from exc
-            raise
+        return await self._call("get_object", Bucket=self.bucket, Key=key)
 
     async def _close_body(self, body: Any) -> None:
         close = getattr(body, "close", None)
         if close is not None:
-            await to_thread.run_sync(close)
+            with CancelScope(shield=True):
+                try:
+                    await to_thread.run_sync(close)
+                except Exception:
+                    logger.warning("Failed to close S3 response body")
+
+    async def _read_body_chunk(self, body: Any, *args: int) -> bytes:
+        try:
+            return await to_thread.run_sync(body.read, *args)
+        except (BotoCoreError, ClientError, OSError) as exc:
+            raise _translate_sdk_error(exc, "read_object_body") from None
 
     async def _read_body(self, body: Any) -> bytes:
         try:
-            return await to_thread.run_sync(body.read)
+            return await self._read_body_chunk(body)
         finally:
             await self._close_body(body)
 
     async def _iter_body(self, body: Any) -> AsyncIterator[bytes]:
         try:
             while True:
-                chunk = await to_thread.run_sync(body.read, self.download_chunk_size)
+                chunk = await self._read_body_chunk(body, self.download_chunk_size)
                 if not chunk:
                     break
                 yield chunk
         finally:
             await self._close_body(body)
-
-    async def _set_sha256_tag(self, key: str, digest: str) -> None:
-        try:
-            await self._call(
-                "put_object_tagging",
-                Bucket=self.bucket,
-                Key=key,
-                Tagging={"TagSet": [{"Key": _SHA256_TAG, "Value": digest}]},
-            )
-        except ClientError:
-            # The file is already safely stored. Metadata can still calculate the
-            # digest by streaming the object when tagging permissions are absent.
-            logger.warning("Could not persist SHA-256 tag for S3 object '{}'", key)
 
     async def _read_upload_chunk(self, file: UploadFile, size: int, digest: Any, total: int) -> tuple[bytes, int]:
         chunk = await file.read(size)
@@ -166,7 +215,7 @@ class S3StorageBackend(StorageBackend):
             "Key": key,
             "Body": body,
             "ContentType": content_type,
-            "Tagging": f"{_SHA256_TAG}={digest}",
+            "Metadata": {_SHA256_METADATA_KEY: digest},
         }
         if not overwrite:
             kwargs["IfNoneMatch"] = "*"
@@ -182,12 +231,14 @@ class S3StorageBackend(StorageBackend):
         digest: Any,
         total_size: int,
         overwrite: bool,
-    ) -> str:
+        expected_sha256: str,
+    ) -> None:
         created = await self._call(
             "create_multipart_upload",
             Bucket=self.bucket,
             Key=key,
             ContentType=content_type,
+            Metadata={_SHA256_METADATA_KEY: expected_sha256},
         )
         upload_id = created["UploadId"]
         parts: list[dict[str, Any]] = []
@@ -231,6 +282,10 @@ class S3StorageBackend(StorageBackend):
                 )
                 parts.append({"ETag": uploaded["ETag"], "PartNumber": part_number})
 
+            # Never publish an object if the source changed after pre-hashing.
+            if digest.hexdigest() != expected_sha256:
+                raise OSError("Upload content changed during multipart transfer")
+
             complete_kwargs: dict[str, Any] = {
                 "Bucket": self.bucket,
                 "Key": key,
@@ -241,20 +296,17 @@ class S3StorageBackend(StorageBackend):
                 complete_kwargs["IfNoneMatch"] = "*"
             await self._call("complete_multipart_upload", **complete_kwargs)
         except BaseException:
-            try:
-                await self._call(
-                    "abort_multipart_upload",
-                    Bucket=self.bucket,
-                    Key=key,
-                    UploadId=upload_id,
-                )
-            except Exception:
-                logger.exception("Failed to abort S3 multipart upload for '{}'", key)
+            with CancelScope(shield=True):
+                try:
+                    await self._call(
+                        "abort_multipart_upload",
+                        Bucket=self.bucket,
+                        Key=key,
+                        UploadId=upload_id,
+                    )
+                except Exception:
+                    logger.warning("Failed to abort S3 multipart upload")
             raise
-
-        sha256 = digest.hexdigest()
-        await self._set_sha256_tag(key, sha256)
-        return sha256
 
     async def save_file(
         self,
@@ -284,38 +336,41 @@ class S3StorageBackend(StorageBackend):
             )
             if not chunk:
                 sha256 = digest.hexdigest()
-                try:
-                    await self._put_small_object(
-                        key=key,
-                        body=bytes(initial),
-                        content_type=content_type,
-                        digest=sha256,
-                        overwrite=overwrite,
-                    )
-                except ClientError as exc:
-                    if self._is_precondition_failed(exc):
-                        raise FileExistsError(f"File {filename} already exists") from exc
-                    raise OSError(f"S3 upload failed for {key}") from exc
+                await self._put_small_object(
+                    key=key,
+                    body=bytes(initial),
+                    content_type=content_type,
+                    digest=sha256,
+                    overwrite=overwrite,
+                )
                 logger.info("File saved successfully: '{}'", filename)
                 return
             initial.extend(chunk)
 
-        try:
-            await self._multipart_upload(
-                file=file,
-                key=key,
-                initial_buffer=initial,
-                content_type=content_type,
-                digest=digest,
-                total_size=total_size,
-                overwrite=overwrite,
+        # Multipart object metadata must be supplied at initiation. UploadFile
+        # is already spooled by Starlette, so pre-hash the remaining bytes and
+        # rewind without allocating a second full-file buffer. Keep the initial
+        # digest for verification during the actual transfer.
+        expected_digest = digest.copy()
+        checked_size = total_size
+        while True:
+            chunk, checked_size = await self._read_upload_chunk(
+                file, self.multipart_chunk_size, expected_digest, checked_size
             )
-        except FileSizeError:
-            raise
-        except ClientError as exc:
-            if self._is_precondition_failed(exc):
-                raise FileExistsError(f"File {filename} already exists") from exc
-            raise OSError(f"S3 multipart upload failed for {key}") from exc
+            if not chunk:
+                break
+        await file.seek(total_size)
+
+        await self._multipart_upload(
+            file=file,
+            key=key,
+            initial_buffer=initial,
+            content_type=content_type,
+            digest=digest,
+            total_size=total_size,
+            overwrite=overwrite,
+            expected_sha256=expected_digest.hexdigest(),
+        )
 
         logger.info("File saved successfully: '{}'", filename)
 
@@ -412,29 +467,18 @@ class S3StorageBackend(StorageBackend):
         names = [str(item["Key"])[len(prefix) :] for item in objects]
         return names[:limit], len(names) > limit
 
-    async def _get_sha256_tag(self, key: str) -> str | None:
-        try:
-            response = await self._call("get_object_tagging", Bucket=self.bucket, Key=key)
-        except ClientError:
-            return None
-        for tag in response.get("TagSet", []):
-            if tag.get("Key") == _SHA256_TAG:
-                value = str(tag.get("Value", ""))
-                if len(value) == 64 and all(char in "0123456789abcdef" for char in value.lower()):
-                    return value.lower()
+    @staticmethod
+    def _metadata_sha256(response: dict[str, Any]) -> str | None:
+        value = str((response.get("Metadata") or {}).get(_SHA256_METADATA_KEY, ""))
+        if len(value) == 64 and all(char in "0123456789abcdef" for char in value.lower()):
+            return value.lower()
         return None
 
-    async def _calculate_sha256(self, key: str) -> str:
-        tagged = await self._get_sha256_tag(key)
-        if tagged:
-            return tagged
-
-        response = await self._get_object(key)
-        body = response["Body"]
+    async def _calculate_body_sha256(self, body: Any) -> str:
         digest = hashlib.sha256()
         try:
             while True:
-                chunk = await to_thread.run_sync(body.read, self.download_chunk_size)
+                chunk = await self._read_body_chunk(body, self.download_chunk_size)
                 if not chunk:
                     break
                 digest.update(chunk)
@@ -454,18 +498,20 @@ class S3StorageBackend(StorageBackend):
 
     async def get_file_metadata(self, folder: str, subfolder: str, filename: str) -> dict[str, object]:
         key = self._object_key(folder, subfolder, filename)
-        try:
-            head = await self._call("head_object", Bucket=self.bucket, Key=key)
-        except ClientError as exc:
-            if self._is_not_found(exc):
-                raise FileNotFoundError(key) from exc
-            raise
+        head = await self._call("head_object", Bucket=self.bucket, Key=key)
+        sha256 = self._metadata_sha256(head)
+        if sha256 is None:
+            # Legacy tags may have been attached to the wrong object by an
+            # older writer. Use one GET snapshot for both bytes and metadata;
+            # mixing the previous HEAD with this GET would introduce a race.
+            head = await self._get_object(key)
+            sha256 = await self._calculate_body_sha256(head["Body"])
         return {
             "filename": filename,
             "size": int(head.get("ContentLength", 0)),
             "content_type": head.get("ContentType") or mimetypes.guess_type(filename)[0] or "application/octet-stream",
             "modified_at": self._format_modified_at(head["LastModified"]),
-            "sha256": await self._calculate_sha256(key),
+            "sha256": sha256,
         }
 
     async def list_file_metadata(self, folder: str, subfolder: str) -> list[dict[str, object]]:
@@ -519,7 +565,12 @@ class S3StorageBackend(StorageBackend):
             )
             # Quiet mode normally omits Deleted entries, so count requested keys
             # unless S3 explicitly reports per-object errors.
-            errors = {item.get("Key") for item in result.get("Errors", [])}
-            deleted += sum(1 for item in batch if item["Key"] not in errors)
+            errors = result.get("Errors", [])
+            if errors:
+                logger.bind(failed_objects=len(errors)).warning("S3 retention batch partially failed")
+                # Do not silently report a successful cleanup cycle. The next
+                # cycle will list remaining expired objects again.
+                raise StorageBackendError()
+            deleted += len(batch)
 
         return deleted

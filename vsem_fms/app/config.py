@@ -32,6 +32,10 @@ class Settings(BaseSettings):
     S3_PREFIX: str = "vsem-fms"
     S3_ADDRESSING_STYLE: Literal["auto", "path", "virtual"] = "auto"
     S3_VERIFY_SSL: bool = True
+    S3_MAX_POOL_CONNECTIONS: int = Field(default=32, ge=1)
+    S3_CONNECT_TIMEOUT_SECONDS: int = Field(default=5, gt=0)
+    S3_READ_TIMEOUT_SECONDS: int = Field(default=60, gt=0)
+    S3_MAX_ATTEMPTS: int = Field(default=3, ge=1, le=10)
     S3_MULTIPART_THRESHOLD_MB: int = Field(default=8, ge=5)
     S3_MULTIPART_CHUNK_SIZE_MB: int = Field(default=8, ge=5)
     S3_DOWNLOAD_CHUNK_SIZE_KB: int = Field(default=1024, ge=64, le=16384)
@@ -54,7 +58,7 @@ class Settings(BaseSettings):
         "This server handles File Management System for arbitrary files. "
         "It allows upload, retrieval, listing, and deletion via HTTP REST API."
     )
-    VERSION: str = "1.1.0"
+    VERSION: str = "1.1.1"
 
     CONTACT: dict[str, str] = {
         "name": "Born2CodeLab",
